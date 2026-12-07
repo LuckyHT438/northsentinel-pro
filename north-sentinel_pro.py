@@ -303,7 +303,7 @@ canadian_symbols = {
     "CNR.TO", "CP.TO", "T.TO", "BCE.TO",
     "BHC.TO", "CSH-UN.TO", "AND.TO",
     "AEM.TO", "ABX.TO", "WPM.TO",
-    "GRDG.TO", "IFC.TO", "SLF.TO", "GWO.TO",
+    "GRGD.TO", "IFC.TO", "SLF.TO", "GWO.TO",
     "MG.TO", "RBA.TO", "TFII.TO"
 }
 
