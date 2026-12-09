@@ -2732,16 +2732,17 @@ def _select_best_per_direction(stocks_results, etfs_results, market_bias):
     return selected_items
 
 def _select_top_candidates_with_diversity_rules(stocks_results, etfs_results, market_bias):
-    """v4.3 — Sélection top-down stricte avec règles de diversité définitives.
+    """v4.4 — Sélection des meilleurs candidats avec diversité stock/ETF.
 
-    Règles absolues :
-      - JAMAIS 2 setups de même TYPE (2 stocks ou 2 ETFs), quelles que
-        soient leurs directions.
-      - JAMAIS 2 setups de même DIRECTION (2 LONGs ou 2 SHORTs), quels
-        que soient leurs types.
-      - Le SEUL cas où 2 setups sont envoyés :
-          1 stock + 1 ETF ET directions opposées (LONG + SHORT).
-      - Dans TOUS les autres cas : envoyer uniquement le TOP 1.
+    Priorités :
+      1. Meilleure paire stock + ETF en directions opposées (LONG/SHORT).
+      2. À défaut, meilleure paire stock + ETF dans la même direction.
+      3. À défaut de paire mixte, meilleur candidat individuel, tous types confondus.
+
+    Les scores de priorité existants sont conservés. Parmi les paires admissibles,
+    on maximise la somme des deux scores ; en cas d'égalité, l'ordre de classement
+    initial (score individuel décroissant) départage les paires de façon stable.
+    Les filtres d'éligibilité en amont ne sont pas modifiés.
     """
     scored = []
     for c in stocks_results:
@@ -2752,37 +2753,81 @@ def _select_top_candidates_with_diversity_rules(stocks_results, etfs_results, ma
     if not scored:
         return []
 
+    # Tri stable : conserve l'ordre d'arrivée en cas d'égalité de score.
     scored.sort(key=lambda x: x[0], reverse=True)
     best_ps, best, best_is_etf = scored[0]
 
     if len(scored) == 1:
-        print(f"     🎯 1 seul candidat → single setup : {best['ticker']} {best['direction']}", flush=True)
-        return [(best, best_is_etf)]
-
-    second_ps, second, second_is_etf = scored[1]
-    type_ok = (best_is_etf != second_is_etf)
-    direction_ok = (best["direction"] != second["direction"])
-
-    if type_ok and direction_ok:
         print(
-            f"     🔀 Top 2 retenus (1 stock + 1 ETF, directions opposées) : "
-            f"{best['ticker']} {best['direction']} ({best_ps:.1f}) + "
-            f"{second['ticker']} {second['direction']} ({second_ps:.1f})",
+            f"     🎯 1 seul candidat admissible → single setup : "
+            f"{best['ticker']} {best['direction']} ({best_ps:.1f})",
             flush=True
         )
-        return [(best, best_is_etf), (second, second_is_etf)]
+        return [(best, best_is_etf)]
 
-    if not type_ok and not direction_ok:
-        reason = "même type ET même direction"
-    elif not type_ok:
-        reason = "même type (2 stocks ou 2 ETFs) — interdit même si directions opposées"
-    else:
-        reason = "même direction (2 LONGs ou 2 SHORTs)"
+    # Les paires sont recherchées dans TOUTE la liste, pas uniquement dans le top 2.
+    opposite_pair = None
+    opposite_pair_total = float("-inf")
+    for i, first in enumerate(scored):
+        for second in scored[i + 1:]:
+            first_ps, first_cand, first_is_etf = first
+            second_ps, second_cand, second_is_etf = second
+            if first_is_etf == second_is_etf:
+                continue
+            if first_cand.get("direction") == second_cand.get("direction"):
+                continue
+            pair_total = first_ps + second_ps
+            if pair_total > opposite_pair_total:
+                opposite_pair = (first, second)
+                opposite_pair_total = pair_total
 
+    if opposite_pair is not None:
+        first, second = opposite_pair
+        first_ps, first_cand, first_is_etf = first
+        second_ps, second_cand, second_is_etf = second
+        print(
+            f"     🔀 Paire prioritaire retenue (1 stock + 1 ETF, directions opposées) : "
+            f"{first_cand['ticker']} {first_cand['direction']} ({first_ps:.1f}) + "
+            f"{second_cand['ticker']} {second_cand['direction']} ({second_ps:.1f}) "
+            f"| score combiné={opposite_pair_total:.1f}",
+            flush=True
+        )
+        return [(first_cand, first_is_etf), (second_cand, second_is_etf)]
+
+    # Si aucune paire opposée n'existe, retenir la meilleure paire mixte,
+    # même si les deux setups vont dans la même direction.
+    same_direction_pair = None
+    same_direction_pair_total = float("-inf")
+    for i, first in enumerate(scored):
+        for second in scored[i + 1:]:
+            first_ps, first_cand, first_is_etf = first
+            second_ps, second_cand, second_is_etf = second
+            if first_is_etf == second_is_etf:
+                continue
+            if first_cand.get("direction") != second_cand.get("direction"):
+                continue
+            pair_total = first_ps + second_ps
+            if pair_total > same_direction_pair_total:
+                same_direction_pair = (first, second)
+                same_direction_pair_total = pair_total
+
+    if same_direction_pair is not None:
+        first, second = same_direction_pair
+        first_ps, first_cand, first_is_etf = first
+        second_ps, second_cand, second_is_etf = second
+        print(
+            f"     🔀 Aucune paire opposée possible — paire stock + ETF retenue "
+            f"(même direction) : {first_cand['ticker']} {first_cand['direction']} "
+            f"({first_ps:.1f}) + {second_cand['ticker']} {second_cand['direction']} "
+            f"({second_ps:.1f}) | score combiné={same_direction_pair_total:.1f}",
+            flush=True
+        )
+        return [(first_cand, first_is_etf), (second_cand, second_is_etf)]
+
+    # Pas de paire stock/ETF possible : un seul candidat, le mieux noté.
     print(
-        f"     🔀 Top 2 refusé ({reason}) → single setup : "
-        f"{best['ticker']} {best['direction']} ({best_ps:.1f}) "
-        f"[2e écarté : {second['ticker']} {second['direction']} ({second_ps:.1f})]",
+        f"     🎯 Aucune paire stock + ETF admissible → single setup : "
+        f"{best['ticker']} {best['direction']} ({best_ps:.1f})",
         flush=True
     )
     return [(best, best_is_etf)]
