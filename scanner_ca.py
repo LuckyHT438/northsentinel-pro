@@ -145,6 +145,12 @@ from urllib3.util.retry import Retry
 
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 logging.getLogger("urllib3").setLevel(logging.CRITICAL)
+
+# LIVE LOGS — chaque print part immédiatement (GitHub Actions ne doit pas attendre la fin du step)
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
 warnings.filterwarnings("ignore")
 
 CONFIG = {
@@ -2865,15 +2871,16 @@ def wait_until_minute(target_total_min):
             return
         time.sleep(30)
         now = datetime.now(MONTREAL_TZ)
-        if (now - last_heartbeat).total_seconds() >= 300:
+        if (now - last_heartbeat).total_seconds() >= 60:
             remaining = target_total_min - (now.hour * 60 + now.minute)
-            print(f"💤 ... encore {remaining} min avant {_fmt_min(target_total_min)}", flush=True)
+            print(f"💤 ... encore {remaining} min avant {_fmt_min(target_total_min)} — en attente LIVE", flush=True)
             last_heartbeat = now
 
 def run_scan(now, session):
     """v4.5 — un scan complet, extrait de main() pour pouvoir être isolé par un
     try/except : une erreur ici n'empêche plus les créneaux suivants."""
-    print(f"\n📊 Scan à {now.strftime('%H:%M')} (session {session})", flush=True)
+    print(f"\n▶️ ===== DÉBUT SCAN {now.strftime('%H:%M')} (session {session}) =====", flush=True)
+    print(f"📊 Scan à {now.strftime('%H:%M')} (session {session})", flush=True)
     t_scan0 = time.time()
     _reset_data_errors()
 
@@ -2994,6 +3001,7 @@ def run_scan(now, session):
         f"TOTAL {t_end - t_scan0:.0f}s",
         flush=True
     )
+    print(f"⏹️ ===== FIN SCAN {now.strftime('%H:%M')} — prochain créneau en attente LIVE =====", flush=True)
 
 def main():
     now = datetime.now(MONTREAL_TZ)
@@ -3076,6 +3084,7 @@ def main():
 
         nxt = pending[0]
         if cur < nxt:
+            print(f"⏳ Attente LIVE jusqu'au scan {_fmt_min(nxt)} — le LIVE reste actif.", flush=True)
             wait_until_minute(nxt)
             continue
 
