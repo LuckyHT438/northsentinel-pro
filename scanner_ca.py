@@ -136,6 +136,9 @@
 #       et les setups Verdict « Mixed ».
 #   E2. Aucun candidat éligible -> message « No valid setup », dont la ligne de
 #       motifs mentionne désormais le critère Verdict/Conviction.
+#   E3. Filtre de frais désactivé (trading manuel sans commission) : commission
+#       fixe/minimale et marge de sécurité mises à 0.0 dans POSITION_CONFIG.
+#       Pour le réactiver (ex. IBKR), remettre 0.010 / 1.00 / 1.00.
 #   Les filtres d'analyse en amont, les paliers de taille et le format des
 #   messages Telegram ne sont pas modifiés (hors la ligne de motifs ci-dessus).
 # ============================================================
@@ -185,13 +188,13 @@ CONFIG = {
         "qty2_pct": 0.0,
         "ibkr_pricing_model": "fixed",
         "ibkr_tiered_commission_per_share": 0.008,
-        "ibkr_fixed_commission_per_share": 0.010,
-        "ibkr_min_commission_per_order": 1.00,
+        "ibkr_fixed_commission_per_share": 0.0,
+        "ibkr_min_commission_per_order": 0.0,
         "ibkr_clearing_per_share": 0.0,
         "ibkr_clearing_cap_per_order": 0.0,
         "ibkr_regulatory_per_share": 0.0,
         "ibkr_regulatory_cap_per_order": 0.0,
-        "fee_safety_buffer_per_order": 1.00,
+        "fee_safety_buffer_per_order": 0.0,
         "fee_safe_trailing": True,   # INACTIF : non lu par le code
         "fee_margin_factor": 1.05
     },
