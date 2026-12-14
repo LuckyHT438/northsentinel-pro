@@ -125,6 +125,19 @@
 #   SIZING, âge de cote, dérive de prix (désormais dans les logs). Messages
 #   supplémentaires (créneau manqué, scan en échec) désactivés par défaut :
 #   scheduling.notify_missed_slot / notify_scan_failure.
+#
+# >>> v4.8 — ÉLIGIBILITÉ TELEGRAM PAR VERDICT/CONVICTION (2026-12-14) <<<
+#   E1. Seuls les candidats Verdict ∈ {Strong, Favorable} ET Conviction ∈
+#       {High, Moderate} peuvent être retenus pour l'envoi Telegram.
+#       Le filtre s'applique AVANT la sélection (score de priorité / règles de
+#       diversité) : un candidat éligible est retenu même s'il a un L2 ou un
+#       score de priorité plus bas qu'un candidat non éligible.
+#       Fini les setups « Conviction: Low » (même avec Verdict Strong/Favorable)
+#       et les setups Verdict « Mixed ».
+#   E2. Aucun candidat éligible -> message « No valid setup », dont la ligne de
+#       motifs mentionne désormais le critère Verdict/Conviction.
+#   Les filtres d'analyse en amont, les paliers de taille et le format des
+#   messages Telegram ne sont pas modifiés (hors la ligne de motifs ci-dessus).
 # ============================================================
 
 import requests
@@ -2838,6 +2851,44 @@ def _select_top_candidates_with_diversity_rules(stocks_results, etfs_results, ma
     )
     return [(best, best_is_etf)]
 
+TELEGRAM_ELIGIBILITY = {
+    "enabled": True,
+    "verdicts": ("Strong", "Favorable"),
+    "convictions": ("High", "Moderate"),
+}
+
+def _filter_telegram_eligible(stocks_results, etfs_results, market_bias):
+    """v4.8 — E1 : ne garde que les candidats Verdict Strong/Favorable ET
+    Conviction High/Moderate. Appliqué avant la sélection top-down, donc un
+    candidat éligible passe devant un candidat non éligible même si ce dernier
+    a un meilleur score de priorité / L2."""
+    if not TELEGRAM_ELIGIBILITY.get("enabled", True):
+        return stocks_results, etfs_results
+
+    ok_v = TELEGRAM_ELIGIBILITY["verdicts"]
+    ok_c = TELEGRAM_ELIGIBILITY["convictions"]
+
+    def _keep(cands, label):
+        kept, dropped = [], []
+        for cand in cands:
+            v, c = _grade(cand, market_bias)
+            if v in ok_v and c in ok_c:
+                kept.append(cand)
+            else:
+                dropped.append(f"{cand['ticker']} {cand['direction']} ({v}/{c})")
+        if dropped:
+            print(f"  🚫 {label} non éligibles Telegram (Verdict/Conviction) : " + ", ".join(dropped), flush=True)
+        return kept
+
+    stocks_ok = _keep(stocks_results, "STOCKS")
+    etfs_ok = _keep(etfs_results, "ETFS")
+    print(
+        f"✅ Éligibles Telegram (Strong/Favorable + High/Moderate) : "
+        f"{len(stocks_ok)}/{len(stocks_results)} stocks, {len(etfs_ok)}/{len(etfs_results)} ETFs",
+        flush=True
+    )
+    return stocks_ok, etfs_ok
+
 def requote_selected(selected_items):
     """v4.5 — re-cote les setups retenus juste avant l'envoi (au plus 2 appels).
     N'altère ni l'entrée ni le SL/TP : renseigne price_now / drift_pct pour
@@ -2929,8 +2980,12 @@ def run_scan(now, session):
     print(f"🧠 SYNTHETIC L2 déjà intégré au pipeline (calculé pré-calibration TP).", flush=True)
 
     # v4.3 — F5 : sélection top-down stricte avec règles de diversité
-    selected_items = _select_top_candidates_with_diversity_rules(
+    # v4.8 — E1 : filtre d'éligibilité Verdict/Conviction AVANT la sélection
+    stocks_eligible, etfs_eligible = _filter_telegram_eligible(
         stocks_results, etfs_results, market_bias
+    )
+    selected_items = _select_top_candidates_with_diversity_rules(
+        stocks_eligible, etfs_eligible, market_bias
     )
     requote_selected(selected_items)   # v4.5 — R6
     for _d, _e in selected_items:      # v4.7 : information dans les LOGS uniquement (messages Telegram inchangés)
@@ -2989,7 +3044,7 @@ def run_scan(now, session):
         msg += f"  🧭 Regime: {regime_name} | Vol: {volatility} | ADX: {adx_display}\n"
         msg += f"  Market Bias: {market_bias}\n"
         msg += f"  Tickers evaluated: {len(STOCK_TICKERS)} stocks, {len(ETF_TICKERS)} ETFs\n"
-        msg += "  All candidates rejected by filters (gap, RVOL, structure SL, structural TP, minimum R/R, or IBKR fee coverage).\n"
+        msg += "  All candidates rejected by at least 1 of these filters (gap, RVOL, structure SL, structural TP, minimum R/R, IBKR fee coverage, or Verdict/Conviction rule).\n"
 
     msg += "\n━━━━━━━━━━━━━━━━━\n\n"
     msg += "<i>Informational automated signal. Not financial or trading advice.</i>"
