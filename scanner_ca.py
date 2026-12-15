@@ -1202,8 +1202,17 @@ def calculate_institutional_interest(info, price, vol_ratio, gap, direction):
     details["total"] = score
     return score, details
 
-def calculate_conviction(direction, gap, vol_ratio, vwap, entry_price, inst_interest, market_bias, poc=None, synthetic_l2_score=50):
-    bias = market_bias.replace("⚪ ", "").replace("🟢 ", "").replace("🔴 ", "").strip()
+def count_green_criteria(data):
+    """Compte les 5 critères verts existants, sans appliquer le biais de marché."""
+    direction = data["direction"]
+    gap = data["gap"]
+    vol_ratio = data["vol_ratio"]
+    vwap = data.get("vwap")
+    entry_price = data["price"]
+    inst_interest = data["inst_interest"]
+    poc = data.get("poc")
+    synthetic_l2_score = data.get("synthetic_l2_score", 50)
+
     green_count = 0
     if direction == "LONG":
         if gap >= 3.0 and vol_ratio >= 1.5:
@@ -1216,12 +1225,6 @@ def calculate_conviction(direction, gap, vol_ratio, vwap, entry_price, inst_inte
             green_count += 1
         if synthetic_l2_score >= SYNTHETIC_L2_CONFIG["strong_threshold"]:
             green_count += 1
-        if green_count >= 4 and bias in ["Neutral", "Risk-on"]:
-            return "High", "🟢"
-        elif green_count >= 3 and bias in ["Neutral", "Risk-on"]:
-            return "Moderate", "🔵"
-        else:
-            return "Low", "🟡"
     else:
         if gap <= -3.0 and vol_ratio >= 1.5:
             green_count += 1
@@ -1233,6 +1236,24 @@ def calculate_conviction(direction, gap, vol_ratio, vwap, entry_price, inst_inte
             green_count += 1
         if synthetic_l2_score >= SYNTHETIC_L2_CONFIG["strong_threshold"]:
             green_count += 1
+    return green_count
+
+
+def calculate_conviction(direction, gap, vol_ratio, vwap, entry_price, inst_interest, market_bias, poc=None, synthetic_l2_score=50):
+    bias = market_bias.replace("⚪ ", "").replace("🟢 ", "").replace("🔴 ", "").strip()
+    green_count = count_green_criteria({
+        "direction": direction, "gap": gap, "vol_ratio": vol_ratio,
+        "vwap": vwap, "price": entry_price, "inst_interest": inst_interest,
+        "poc": poc, "synthetic_l2_score": synthetic_l2_score
+    })
+    if direction == "LONG":
+        if green_count >= 4 and bias in ["Neutral", "Risk-on"]:
+            return "High", "🟢"
+        elif green_count >= 3 and bias in ["Neutral", "Risk-on"]:
+            return "Moderate", "🔵"
+        else:
+            return "Low", "🟡"
+    else:
         if green_count >= 4 and bias in ["Neutral", "Risk-off"]:
             return "High", "🟢"
         elif green_count >= 3 and bias in ["Neutral", "Risk-off"]:
@@ -2892,6 +2913,48 @@ def _filter_telegram_eligible(stocks_results, etfs_results, market_bias):
     )
     return stocks_ok, etfs_ok
 
+
+# v4.9 — exception encadrée : un unique Low/Strong avec >=3 critères verts.
+TELEGRAM_LOW_EXCEPTION = {
+    "enabled": True,
+    "shadow_mode": False,  # False = règle opérationnelle et envoi Telegram
+    "verdict": "Strong",
+    "min_green": 3,
+}
+
+
+def _pick_low_exception(stocks, etfs, bias):
+    """Retourne le meilleur candidat Low admissible, sans modifier les filtres amont."""
+    cfg = TELEGRAM_LOW_EXCEPTION
+    if not cfg.get("enabled", False):
+        return []
+
+    pool = []
+    for candidates, is_etf in ((stocks, False), (etfs, True)):
+        for candidate in candidates:
+            verdict, conviction = _grade(candidate, bias)
+            green_count = count_green_criteria(candidate)
+            if (conviction == "Low"
+                    and verdict == cfg.get("verdict", "Strong")
+                    and green_count >= int(cfg.get("min_green", 3))):
+                priority = calculate_priority_score(candidate, bias, is_etf)
+                pool.append((priority, candidate, is_etf, green_count))
+
+    if not pool:
+        print("  ℹ️ Exception Low : aucun candidat ne satisfait les critères.", flush=True)
+        return []
+
+    # Tri stable : score de priorité décroissant, ordre d'analyse en cas d'égalité.
+    pool.sort(key=lambda item: item[0], reverse=True)
+    priority, best, is_etf, green_count = pool[0]
+    print(
+        f"  🟡 Exception Low admissible : {best['ticker']} {best['direction']} "
+        f"| Verdict=Strong | Conviction=Low | critères verts={green_count}/5 "
+        f"| priorité={priority:.2f} | candidats admissibles={len(pool)}",
+        flush=True
+    )
+    return [(best, is_etf)]
+
 def requote_selected(selected_items):
     """v4.5 — re-cote les setups retenus juste avant l'envoi (au plus 2 appels).
     N'altère ni l'entrée ni le SL/TP : renseigne price_now / drift_pct pour
@@ -2990,6 +3053,24 @@ def run_scan(now, session):
     selected_items = _select_top_candidates_with_diversity_rules(
         stocks_eligible, etfs_eligible, market_bias
     )
+
+    # v4.9 — Exception Low uniquement si la sélection normale est vide.
+    # On examine les candidats analysés en amont du filtre Telegram v4.8 :
+    # les filtres d'analyse/rejets restent donc pleinement applicables.
+    if not selected_items and TELEGRAM_LOW_EXCEPTION.get("enabled", False):
+        low_pick = _pick_low_exception(stocks_results, etfs_results, market_bias)
+        if low_pick:
+            if TELEGRAM_LOW_EXCEPTION.get("shadow_mode", False):
+                candidate = low_pick[0][0]
+                print(
+                    f"  👁️ [SHADOW] Exception Low non envoyée : "
+                    f"{candidate['ticker']} {candidate['direction']}",
+                    flush=True
+                )
+            else:
+                selected_items = low_pick
+                print("  🚀 Exception Low activée : le setup sera envoyé via le pipeline normal.", flush=True)
+
     requote_selected(selected_items)   # v4.5 — R6
     for _d, _e in selected_items:      # v4.7 : information dans les LOGS uniquement (messages Telegram inchangés)
         _age, _dr = _d.get("quote_age_min"), _d.get("drift_pct")
