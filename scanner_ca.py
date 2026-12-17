@@ -140,6 +140,7 @@ import sys
 import re
 import logging
 import warnings
+import json
 from datetime import datetime, timezone, timedelta
 from bs4 import BeautifulSoup
 import pytz
@@ -297,7 +298,7 @@ CONFIG = {
         "requote_before_send": True,   # re-coter les setups retenus juste avant l'envoi
         "drift_warn_pct": 0.30,        # avertir si le prix a bougé de plus de 0,30 % depuis le scan
         "rvol_for_volume_signals": True,    # v4.6 : True = RVOL intraday ; False = volume cumulé (historique)
-        "missing_data_gives_point": True,   # True = historique (float/beta/shortRatio absents = +1)
+        "missing_data_gives_point": False,  # donnée absente = 0 point
     },
 
     "telegram": {
@@ -338,7 +339,7 @@ CONFIG = {
         "inverse_etfs": [
             "CNDI.TO", "CNDD.TO", "SCND.TO", "CFOD.TO", "NRGD.TO", "GDXD.TO",
             "SPXI.TO", "SPXD.TO", "SSPX.TO", "QQI.TO", "QQD.TO", "SQQQ.TO",
-            "SRSL.TO", "SOXS.NE", "STLT.NE",
+            "SRSL.TO", "SOXS.TO", "STLT.TO",
             "HOD.TO", "HND.TO", "GLDD.TO", "SLVD.TO", "BITI.TO"
         ],
         "etfs": [
@@ -437,6 +438,61 @@ def create_session():
 HTTP_SESSION = create_session()
 
 DATA_ERRORS = {}
+TP_SL_DIAGNOSTICS = []
+TP_SL_DIAGNOSTICS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tp_sl_diagnostics.json")
+TP_SL_DIAGNOSTICS_RETENTION_DAYS = 30
+
+def _record_tp_sl_diagnostic(ticker, instrument_type, stage, reason, **metrics):
+    """Conserve les diagnostics TP/SL des candidats rejetés, sans modifier la sélection."""
+    record = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "ticker": ticker, "instrument_type": instrument_type,
+        "stage": stage, "reason": reason,
+    }
+    for key, value in metrics.items():
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            record[key] = value
+        else:
+            try:
+                record[key] = json.loads(json.dumps(value, default=str))
+            except Exception:
+                record[key] = str(value)
+    TP_SL_DIAGNOSTICS.append(record)
+    print("  🧾 TP/SL diagnostic: " + json.dumps(record, ensure_ascii=False, default=str), flush=True)
+
+def _save_tp_sl_diagnostics():
+    """Fusionne les rejets du scan au JSON et conserve les 30 derniers jours."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=TP_SL_DIAGNOSTICS_RETENTION_DAYS)
+    records = []
+    try:
+        if os.path.exists(TP_SL_DIAGNOSTICS_FILE):
+            with open(TP_SL_DIAGNOSTICS_FILE, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+            records = payload.get("records", []) if isinstance(payload, dict) else []
+    except (OSError, json.JSONDecodeError, AttributeError):
+        records = []
+    kept = []
+    for item in records + TP_SL_DIAGNOSTICS:
+        try:
+            stamp = datetime.fromisoformat(item.get("timestamp", "").replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            if stamp >= cutoff:
+                kept.append(item)
+        except (TypeError, ValueError):
+            continue
+    payload = {
+        "schema_version": 1,
+        "retention_days": TP_SL_DIAGNOSTICS_RETENTION_DAYS,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "records": kept,
+    }
+    tmp = TP_SL_DIAGNOSTICS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2, default=str)
+    os.replace(tmp, TP_SL_DIAGNOSTICS_FILE)
+    print(f"  💾 Diagnostics TP/SL sauvegardés : {len(TP_SL_DIAGNOSTICS)} rejet(s) ce scan, {len(kept)} conservé(s) sur 30 jours → {TP_SL_DIAGNOSTICS_FILE}", flush=True)
+
 
 def _note_error(kind):
     """v4.5 — compte les erreurs réseau/données par type (remis à zéro à chaque scan)."""
@@ -1867,7 +1923,7 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
 
         # v4.5 — R7 : interrupteurs data_robustness.
         vol_point_deferred = bool(ROBUST_CONFIG.get("rvol_for_volume_signals", False))
-        free_pts = bool(ROBUST_CONFIG.get("missing_data_gives_point", True))
+        free_pts = bool(ROBUST_CONFIG.get("missing_data_gives_point", False))
         if not vol_point_deferred and vol_ratio > 0.0:
             score += 1
 
@@ -1983,6 +2039,12 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
             price, direction, structure, regime_sl_mult=regime.get("sl_mult_adj", 1.0)
         )
         if structural_sl is None:
+            _record_tp_sl_diagnostic(ticker, "stock", "SL_STRUCTURE", "SL structurel indisponible/invalide",
+                                     entry=price, atr_pct=atr_pct, gap_pct=gap,
+                                     setup_type=(structure or {}).get("setup_type"),
+                                     structure_level=(structure or {}).get("structure_level"),
+                                     invalidation_level=(structure or {}).get("invalidation_level"),
+                                     regime=regime.get("regime"))
             if verbose:
                 print("     ❌ SL structurel indisponible/invalide", flush=True)
             reject_stats["sl"] = reject_stats.get("sl", 0) + 1
@@ -1994,6 +2056,15 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
 
         sl_final = validate_sl_bounds_only(structural_sl)
         if sl_final is None:
+            _record_tp_sl_diagnostic(ticker, "stock", "SL_BOUNDS", "SL structurel hors bornes MAX",
+                                     entry=price, sl_pct=structural_sl.get("sl_pct"),
+                                     sl_price=structural_sl.get("sl_price"), sl_atr=structural_sl.get("sl_atr"),
+                                     sl_min=INTRADAY_FILTERS.get("sl_min_pct"),
+                                     sl_max=INTRADAY_FILTERS.get("sl_max_pct"), atr_pct=atr_pct,
+                                     setup_type=(structure or {}).get("setup_type"),
+                                     structure_level=(structure or {}).get("structure_level"),
+                                     invalidation_level=(structure or {}).get("invalidation_level"),
+                                     regime=regime.get("regime"))
             if verbose:
                 print(
                     f"     ❌ SL structurel hors bornes MAX : {structural_sl['sl_pct']:.2f}% "
@@ -2055,12 +2126,25 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
             verbose=verbose,
         )
         if tp_final is None:
+            _record_tp_sl_diagnostic(ticker, "stock", "TP_STRUCTURE", "Aucun TP structurel valide",
+                                     entry=price, sl_pct=sl_final, sl_price=structural_sl.get("sl_price"),
+                                     atr_pct=atr_pct, atr_tp_reference=tp_ref_adj,
+                                     min_rr=min_rr, max_rr=weak_max_rr,
+                                     tp_candidates=tp_candidates,
+                                     atr_lower_mult=INTRADAY_FILTERS.get("structural_tp_atr_lower_mult", 0.25),
+                                     atr_upper_mult=INTRADAY_FILTERS.get("structural_tp_atr_upper_mult", 1.20),
+                                     regime=regime.get("regime"), conviction=conv_label_prelim)
             if verbose:
                 print("     ❌ Setup rejeté : aucun TP structurel valide", flush=True)
             reject_stats["tp"] = reject_stats.get("tp", 0) + 1
             return None
 
         if tp_final <= 0 or sl_final <= 0 or (tp_final / sl_final) < (min_rr - 1e-6):
+            _record_tp_sl_diagnostic(ticker, "stock", "RR_MIN", "R/R final inférieur au minimum",
+                                     entry=price, tp_pct=tp_final, sl_pct=sl_final,
+                                     rr=(tp_final / sl_final if sl_final else None), min_rr=min_rr,
+                                     tp_source=tp_source_label, atr_pct=atr_pct,
+                                     tp_candidates=tp_candidates, regime=regime.get("regime"))
             if verbose:
                 print(
                     f"     ❌ R/R final {tp_final/sl_final:.2f}:1 < min {min_rr:.1f}:1",
@@ -2072,6 +2156,11 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
         if conv_label_prelim == "Low" and inst_score <= 3:
             atr_hard_cap = (atr_pct * TP_CALIBRATION.get("atr_hard_cap_mult", 1.5)) if atr_pct else 6.0
             if tp_final > atr_hard_cap:
+                _record_tp_sl_diagnostic(ticker, "stock", "TP_ATR_CAP", "TP supérieur au plafond ATR",
+                                         entry=price, tp_pct=tp_final, sl_pct=sl_final,
+                                         atr_pct=atr_pct, atr_hard_cap=atr_hard_cap,
+                                         conviction=conv_label_prelim, inst_interest=inst_score,
+                                         tp_source=tp_source_label, regime=regime.get("regime"))
                 if verbose:
                     print(
                         f"     🚨 GARDE-FOU COHÉRENCE: TP {tp_final:.2f}% > cap ATR "
@@ -2267,6 +2356,12 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
             price, direction, structure, regime_sl_mult=regime.get("sl_mult_adj", 1.0)
         )
         if structural_sl is None:
+            _record_tp_sl_diagnostic(ticker, "etf", "SL_STRUCTURE", "SL structurel indisponible/invalide",
+                                     entry=price, atr_pct=atr_pct, gap_pct=gap,
+                                     setup_type=(structure or {}).get("setup_type"),
+                                     structure_level=(structure or {}).get("structure_level"),
+                                     invalidation_level=(structure or {}).get("invalidation_level"),
+                                     regime=regime.get("regime"))
             print(f"  ❌ ETF {ticker}: SL structurel indisponible/invalide", flush=True)
             reject_stats["sl"] = reject_stats.get("sl", 0) + 1
             return None
@@ -2279,6 +2374,10 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
 
         sl_final = validate_sl_bounds_only(structural_sl)
         if sl_final is None:
+            _record_tp_sl_diagnostic(ticker, "etf", "SL_BOUNDS", "SL structurel hors bornes MAX",
+                                     entry=price, sl_pct=structural_sl.get("sl_pct"),
+                                     sl_price=structural_sl.get("sl_price"), sl_atr=structural_sl.get("sl_atr"),
+                                     atr_pct=atr_pct, regime=regime.get("regime"))
             print(
                 f"  ❌ ETF {ticker}: SL structurel hors bornes MAX "
                 f"{structural_sl['sl_pct']:.2f}% ({structural_sl.get('sl_atr', 0):.2f} ATR)", flush=True
@@ -2331,11 +2430,23 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
             verbose=False,
         )
         if tp_final is None:
+            _record_tp_sl_diagnostic(ticker, "etf", "TP_STRUCTURE", "Aucun TP structurel valide",
+                                     entry=price, sl_pct=sl_final, sl_price=structural_sl.get("sl_price"),
+                                     atr_pct=atr_pct, atr_tp_reference=tp_ref_adj,
+                                     min_rr=min_rr, max_rr=weak_max_rr, tp_candidates=tp_candidates,
+                                     atr_lower_mult=INTRADAY_FILTERS.get("structural_tp_atr_lower_mult", 0.25),
+                                     atr_upper_mult=INTRADAY_FILTERS.get("structural_tp_atr_upper_mult", 1.20),
+                                     regime=regime.get("regime"), conviction=conv_label_prelim)
             print(f"  ❌ ETF {ticker}: aucun TP structurel valide (fenêtre ATR / R/R / structure)", flush=True)
             reject_stats["tp"] = reject_stats.get("tp", 0) + 1
             return None
 
         if tp_final <= 0 or sl_final <= 0 or (tp_final / sl_final) < (min_rr - 1e-6):
+            _record_tp_sl_diagnostic(ticker, "etf", "RR_MIN", "R/R final inférieur au minimum",
+                                     entry=price, tp_pct=tp_final, sl_pct=sl_final,
+                                     rr=(tp_final / sl_final if sl_final else None), min_rr=min_rr,
+                                     tp_source=tp_source_label, atr_pct=atr_pct,
+                                     tp_candidates=tp_candidates, regime=regime.get("regime"))
             print(
                 f"  ❌ ETF {ticker}: R/R final {tp_final/sl_final:.2f}:1 < min {min_rr:.1f}:1",
                 flush=True
@@ -2346,6 +2457,11 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
         if conv_label_prelim == "Low" and inst_score <= 3:
             atr_hard_cap = (atr_pct * TP_CALIBRATION.get("atr_hard_cap_mult", 1.5)) if atr_pct else 6.0
             if tp_final > atr_hard_cap:
+                _record_tp_sl_diagnostic(ticker, "etf", "TP_ATR_CAP", "TP supérieur au plafond ATR",
+                                         entry=price, tp_pct=tp_final, sl_pct=sl_final,
+                                         atr_pct=atr_pct, atr_hard_cap=atr_hard_cap,
+                                         conviction=conv_label_prelim, inst_interest=inst_score,
+                                         tp_source=tp_source_label, regime=regime.get("regime"))
                 print(
                     f"  ❌ ETF {ticker}: garde-fou cohérence TP {tp_final:.2f}% > cap ATR "
                     f"{atr_hard_cap:.2f}% (conv Low, inst {inst_score})", flush=True
@@ -2726,6 +2842,7 @@ def run_scan(now, session):
     print(f"📊 Scan à {now.strftime('%H:%M')} (session {session})", flush=True)
     t_scan0 = time.time()
     _reset_data_errors()
+    TP_SL_DIAGNOSTICS.clear()
     _RS_CACHE.clear()
     global _RS_BENCHMARK_CACHE
     _RS_BENCHMARK_CACHE = None
@@ -2774,6 +2891,7 @@ def run_scan(now, session):
             print("❌", flush=True)
     _print_reject_stats(etfs_reject, "ETFS")
     t_etfs = time.time()
+    _save_tp_sl_diagnostics()
     _print_data_errors()
 
     ages = sorted(r["quote_age_min"] for r in (stocks_results + etfs_results) if r.get("quote_age_min") is not None)
@@ -2833,7 +2951,7 @@ def run_scan(now, session):
         tiers[f"{pct:.0f}%"] = tiers.get(f"{pct:.0f}%", 0) + 1
     if grades:
         print("📈 Candidats par Verdict/Conviction : " + " ".join(f"{k}={n}" for k, n in sorted(grades.items())), flush=True)
-        print("📐 Paliers de taille (rang 1/1) : " + " ".join(f"{k}={n}" for k, n in sorted(tiers.items(), reverse=True)), flush=True)
+        print("📐 Sizing théorique par paliers (simulation rang 1/1, non exécuté) : " + " ".join(f"{k}={n}" for k, n in sorted(tiers.items(), reverse=True)), flush=True)
 
     now_scan = datetime.now(MONTREAL_TZ)
     header = (
