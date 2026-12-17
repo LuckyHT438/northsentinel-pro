@@ -261,7 +261,15 @@ def is_market_closed(check_date=None):
         check_date = check_date.date()
 
     year = check_date.year
-    early_close_dates = {date(year, 11, 28), date(year, 12, 24), date(year, 12, 31)}
+    thanksgiving = date(year, 11, 1)
+    while thanksgiving.weekday() != 3:  # fourth Thursday of November
+        thanksgiving += timedelta(days=1)
+    thanksgiving += timedelta(days=21)
+    black_friday = thanksgiving + timedelta(days=1)
+    early_close_dates = {black_friday}
+    christmas_eve = date(year, 12, 24)
+    if christmas_eve.weekday() < 5:
+        early_close_dates.add(christmas_eve)
 
     if check_date in early_close_dates:
         return 'early_close'
@@ -317,36 +325,58 @@ def send_telegram(message, chat_ids=None):
 
     if chat_ids is None:
         chat_ids = [TELEGRAM_CHAT_ID]
-
-    if not isinstance(chat_ids, list):
+    elif not isinstance(chat_ids, list):
         chat_ids = [chat_ids]
+
+    chat_ids = [chat_id for chat_id in chat_ids if chat_id]
+    if not chat_ids:
+        print("⚠️ Aucun destinataire Telegram valide — message non envoyé")
+        return False
 
     success = True
     for chat_id in chat_ids:
-        if not chat_id:
-            continue
         try:
             url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
             payload = {"chat_id": chat_id, "text": message, "parse_mode": "HTML"}
-            r = requests.post(url, json=payload, timeout=10)
-            if r.status_code == 200:
-                print(f"✅ Message envoyé à {chat_id}")
+            response = HTTP_SESSION.post(url, json=payload, timeout=10)
+            try:
+                result = response.json()
+            except Exception:
+                result = {}
+            if response.status_code == 200 and result.get("ok") is True:
+                print(f"✅ Message Telegram confirmé pour {chat_id}")
             else:
-                print(f"❌ Échec pour {chat_id}: {r.status_code} - {r.text}")
+                description = result.get("description") or response.text[:300]
+                print(f"❌ Échec Telegram pour {chat_id}: HTTP {response.status_code} — {description}")
                 success = False
         except Exception as e:
-            print(f"❌ Erreur pour {chat_id}: {e}")
+            print(f"❌ Erreur Telegram pour {chat_id}: {e}")
             success = False
 
     return success
 
+
+def get_market_region(ticker, info=None):
+    """Classification centralisée US/CA, fondée sur le symbole puis l'exchange."""
+    symbol = str(ticker or '').upper()
+    canadian_suffixes = ('.TO', '.V', '.CN', '.NE', '.TSX', '.TSXV')
+    if symbol.endswith(canadian_suffixes) or symbol in canadian_symbols:
+        return 'CA'
+    exchange = (info or {}).get('exchange', '')
+    canadian_exchanges = {'TOR', 'TSX', 'TRV', 'TSXV', 'CNQ', 'CSE', 'NEO', 'NEO-L'}
+    if str(exchange).upper() in canadian_exchanges:
+        return 'CA'
+    return 'US'
+
+
 def get_exchange_from_info(info):
-    exchange = info.get('exchange', '')
+    exchange = str(info.get('exchange', '') or '').upper()
     exchange_map = {
         'NMS': 'NASDAQ', 'NGM': 'NASDAQ', 'NCM': 'NASDAQ',
         'NYQ': 'NYSE', 'NYM': 'NYSE', 'PCX': 'ARCA',
         'BTS': 'BATS', 'ASE': 'AMEX', 'PSE': 'NYSE ARCA',
-        'TOR': 'TMX', 'TSX': 'TMX', 'TRV': 'TSXV', 'CNQ': 'CSE'
+        'TOR': 'TMX', 'TSX': 'TMX', 'TRV': 'TSXV', 'CNQ': 'CSE',
+        'NEO': 'NEO', 'NEO-L': 'NEO'
     }
     return exchange_map.get(exchange, exchange if exchange else 'US')
 
@@ -375,78 +405,107 @@ MARKET_ETFS_CA = {
     "XUT.TO": "Utilities",
 }
 
+# Cache partagé entre le biais global et les biais régionaux (TTL 180 s).
+_MARKET_BIAS_CACHE_TTL = 180
+_SECTOR_PERFORMANCE_CACHE = {}
+_MARKET_BIAS_CACHE = {}
+_GLOBAL_MARKET_BIAS_CACHE = {'timestamp': 0.0, 'value': None}
+
+
 def _get_sector_performance(ticker):
-    """Return today's performance for a sector ETF"""
+    """Performance du jour d'un ETF, mise en cache pour limiter les appels Yahoo."""
+    now = time.time()
+    cached = _SECTOR_PERFORMANCE_CACHE.get(ticker)
+    if cached and now - cached['timestamp'] < _MARKET_BIAS_CACHE_TTL:
+        return cached['value']
+    value = None
     try:
-        stock = yf.Ticker(ticker)
-        info = stock.info
+        stock = yf.Ticker(ticker, session=HTTP_SESSION)
+        info = stock.info or {}
         price = info.get('currentPrice') or info.get('regularMarketPrice')
         prev_close = info.get('previousClose')
-        if price and prev_close and prev_close > 0:
-            change = (price - prev_close) / prev_close * 100
-            return change
-    except:
-        pass
-    return None
+        if price is not None and prev_close is not None and prev_close > 0:
+            value = (price - prev_close) / prev_close * 100
+    except Exception:
+        value = None
+    _SECTOR_PERFORMANCE_CACHE[ticker] = {'timestamp': now, 'value': value}
+    return value
+
 
 def _get_market_bias(ticker):
     """
-    Return market bias (Risk-on / Risk-off / Neutral) for the relevant market
-    (US or CA) based on the ticker's exchange.
+    Return market bias (Risk-on / Risk-off / Neutral) for the relevant market.
+    Le résultat est partagé entre tous les tickers de la même région pendant 180 s.
     """
-    is_ca = ticker.endswith('.TO')
-    market_etfs = MARKET_ETFS_CA if is_ca else MARKET_ETFS_US
-    
-    performances = {}
+    market_label = get_market_region(ticker)
+    now = time.time()
+    cached = _MARKET_BIAS_CACHE.get(market_label)
+    if cached and now - cached['timestamp'] < _MARKET_BIAS_CACHE_TTL:
+        return cached['value']
+
+    market_etfs = MARKET_ETFS_CA if market_label == 'CA' else MARKET_ETFS_US
     up_count = 0
     down_count = 0
-    
-    for etf, name in market_etfs.items():
+    valid_count = 0
+
+    for etf in market_etfs:
         change = _get_sector_performance(etf)
-        if change is not None:
-            performances[name] = {"ticker": etf, "change": change}
-            if change > 0.3:
-                up_count += 1
-            elif change < -0.3:
-                down_count += 1
-    
-    if not performances:
-        return "⚪ Neutral (N/A)"
-    
-    market_label = "CA" if is_ca else "US"
-    if up_count > down_count:
-        return f"🟢 Risk-on ({market_label})"
+        if change is None:
+            continue
+        valid_count += 1
+        if change > 0.3:
+            up_count += 1
+        elif change < -0.3:
+            down_count += 1
+
+    if valid_count == 0:
+        result = "⚪ Neutral (N/A)"
+    elif up_count > down_count:
+        result = f"🟢 Risk-on ({market_label})"
     elif down_count > up_count:
-        return f"🔴 Risk-off ({market_label})"
+        result = f"🔴 Risk-off ({market_label})"
     else:
-        return f"⚪ Neutral ({market_label})"
+        result = f"⚪ Neutral ({market_label})"
+
+    _MARKET_BIAS_CACHE[market_label] = {'timestamp': now, 'value': result}
+    return result
+
 
 def get_global_market_bias():
     """
-    Calcule le biais global du marché (US + CA) en analysant les secteurs ETF.
-    Retourne 'Risk-on', 'Risk-off' ou 'Neutral'.
+    Calcule le biais global US + CA; cache le résultat et réutilise les
+    performances sectorielles déjà mises en cache.
     """
+    now = time.time()
+    cached = _GLOBAL_MARKET_BIAS_CACHE
+    if cached['value'] is not None and now - cached['timestamp'] < _MARKET_BIAS_CACHE_TTL:
+        return cached['value']
+
     all_etfs = {**MARKET_ETFS_US, **MARKET_ETFS_CA}
     up_count = 0
     down_count = 0
+    valid_count = 0
 
-    for ticker, _ in all_etfs.items():
+    for ticker in all_etfs:
         change = _get_sector_performance(ticker)
-        if change is not None:
-            if change > 0.3:
-                up_count += 1
-            elif change < -0.3:
-                down_count += 1
+        if change is None:
+            continue
+        valid_count += 1
+        if change > 0.3:
+            up_count += 1
+        elif change < -0.3:
+            down_count += 1
 
-    if up_count == 0 and down_count == 0:
-        return "Neutral"
-
-    if up_count > down_count:
-        return "Risk-on"
-    elif down_count > up_count:
-        return "Risk-off"
+    if valid_count == 0 or up_count == down_count:
+        result = "Neutral"
+    elif up_count > down_count:
+        result = "Risk-on"
     else:
-        return "Neutral"
+        result = "Risk-off"
+
+    _GLOBAL_MARKET_BIAS_CACHE.update({'timestamp': now, 'value': result})
+    return result
+
 
 def get_market_bias_adjustment(bias_text):
     """
@@ -527,11 +586,9 @@ def get_trail_percent(score, is_fnb=False, cap_category="Large Cap", market_bias
         else:
             base = 4.0
     else:
-        if score >= 9:
-            base = 2.5
-        elif score == 8:
-            base = 3.0
-        elif score == 7:
+        # Score Stocks sur 7 : conserver les paliers historiquement atteignables.
+        # Les anciens paliers 8/9 sont supprimés (aucun critère correspondant).
+        if score == 7:
             base = 3.5
         elif score == 6:
             base = 4.0
@@ -586,9 +643,9 @@ def get_fnb_tp_multiplier(score, gap, post_news=False, market_bias=None, confide
     return round(base, 3)
 
 def get_sl_multiplier(score, cap_category="Large Cap", market_bias=None, confidence=None, spread_pct=0.0):
-    if score >= 8:
-        base = 0.97
-    elif score >= 6:
+    # Score Stocks sur 7 : le palier >= 8 était inatteignable et est supprimé.
+    # Le seuil absolu >= 6 et ses paramètres restent inchangés.
+    if score >= 6:
         base = 0.96
     else:
         base = 0.95
@@ -600,6 +657,17 @@ def get_sl_multiplier(score, cap_category="Large Cap", market_bias=None, confide
     return round(base - cap_adj["sl"] - bias_adj["sl"] - conf_adj["sl"] - spread_adj, 3)
 
 def calculate_quantity(entry_price, stop_price, capital, risk_per_trade, max_capital_per_position):
+    """Quantité entière respectant simultanément le risque et l'exposition max."""
+    try:
+        values = (entry_price, stop_price, capital, risk_per_trade, max_capital_per_position)
+        if any(v is None for v in values):
+            return 0
+        if entry_price <= 0 or stop_price <= 0 or capital <= 0:
+            return 0
+        if risk_per_trade <= 0 or max_capital_per_position <= 0:
+            return 0
+    except (TypeError, ValueError):
+        return 0
     risk_amount = capital * risk_per_trade
     max_exposure = capital * max_capital_per_position
     stop_distance = entry_price - stop_price
@@ -815,8 +883,10 @@ def is_high_impact_news(for_tomorrow=False):
     unique_news = []
     seen_events = set()
     for news in all_news:
-        key = news['event'].lower().strip()
-        if key not in seen_events:
+        # Normalisation pour dédupliquer un même événement dont la ponctuation
+        # ou les espaces diffèrent selon la source.
+        key = re.sub(r'[^a-z0-9]+', ' ', str(news.get('event', '')).lower()).strip()
+        if key and key not in seen_events:
             seen_events.add(key)
             unique_news.append(news)
     if for_tomorrow:
@@ -841,7 +911,7 @@ def is_high_impact_news(for_tomorrow=False):
 # ============================================================
 
 def get_tickers_canada():
-    tickers = ["TD.TO","BMO.TO","BNS.TO","NA.TO","ENB.TO","SU.TO","CNQ.TO","SOBO.TO","FTS.TO","AQN.TO","H.TO","BEP-UN.TO","SHOP.TO","LSPD.TO","OTEX.TO","SPCX.TO","CAE.TO","MDA.TO","BBD-B.TO","L.TO","MRU.TO","CCO.TO","DOL.TO","CNR.TO","CP.TO","T.TO","BCE.TO","BHC.TO","CSH-UN.TO","AND.TO","AEM.TO","ABX.TO","WPM.TO","GRDG.TO","IFC.TO","SLF.TO","GWO.TO","MG.TO","RBA.TO","TFII.TO"]
+    tickers = ["TD.TO","BMO.TO","BNS.TO","NA.TO","ENB.TO","SU.TO","CNQ.TO","SOBO.TO","FTS.TO","AQN.TO","H.TO","BEP-UN.TO","SHOP.TO","LSPD.TO","OTEX.TO","SPCX.TO","CAE.TO","MDA.TO","BBD-B.TO","L.TO","MRU.TO","CCO.TO","DOL.TO","CNR.TO","CP.TO","T.TO","BCE.TO","BHC.TO","CSH-UN.TO","AND.TO","AEM.TO","ABX.TO","WPM.TO","GRGD.TO","IFC.TO","SLF.TO","GWO.TO","MG.TO","RBA.TO","TFII.TO"]
     random.shuffle(tickers)
     selected = tickers[:20]
     print(f"📊 Canada: {len(selected)} tickers (out of 40)")
@@ -930,8 +1000,8 @@ def get_dynamic_etfs():
     tickers = list(dict.fromkeys(tickers))
     
     # Séparer US et CA
-    us_etfs = [t for t in tickers if not t.endswith('.TO')]
-    ca_etfs_final = [t for t in tickers if t.endswith('.TO')]
+    us_etfs = [t for t in tickers if get_market_region(t) == 'US']
+    ca_etfs_final = [t for t in tickers if get_market_region(t) == 'CA']
     
     # Limiter à 15 US et 15 CA (garantir au moins 15 CA)
     us_etfs = us_etfs[:15]
@@ -977,9 +1047,9 @@ def get_fnb_list(exclude_ca=False, exclude_us=False):
     all_fnb = get_dynamic_etfs()
     
     if exclude_ca:
-        all_fnb = [f for f in all_fnb if not f.endswith('.TO')]
+        all_fnb = [f for f in all_fnb if get_market_region(f) == 'US']
     if exclude_us:
-        all_fnb = [f for f in all_fnb if f.endswith('.TO')]
+        all_fnb = [f for f in all_fnb if get_market_region(f) == 'CA']
     
     print(f"🎯 TOTAL ETFs: {len(all_fnb)} tickers")
     return all_fnb
@@ -995,22 +1065,23 @@ def calculate_rsi(prices, period=14):
     rsi = 100 - (100 / (1 + rs))
     return rsi.iloc[-1] if len(rsi) > 0 else None
 
-def get_stock_data(ticker, rate_limited_flag):
+def get_stock_data(ticker, rate_limited_flag, global_bias=None):
     now_mtl = datetime.now(MONTREAL_TZ)
     market_status = is_market_closed()
 
     _last_reject_reason[0] = ""
 
-    if ticker not in canadian_symbols and market_status in ('closed', 'us_closed'):
+    market_region = get_market_region(ticker)
+    if market_region == 'US' and market_status in ('closed', 'us_closed'):
         _last_reject_reason[0] = "Market closed (US)"
         return None
-    if ticker in canadian_symbols and market_status in ('closed', 'ca_closed'):
+    if market_region == 'CA' and market_status in ('closed', 'ca_closed'):
         _last_reject_reason[0] = "Market closed (CA)"
         return None
 
     try:
         stock = yf.Ticker(ticker, session=HTTP_SESSION)
-        info = stock.info
+        info = stock.info or {}
         time.sleep(random.uniform(0.3, 0.5))
         if not info or (info.get('regularMarketPrice') is None and info.get('currentPrice') is None):
             if info.get('message') and 'rate' in str(info.get('message', '')).lower():
@@ -1051,20 +1122,20 @@ def get_stock_data(ticker, rate_limited_flag):
             _last_reject_reason[0] = "No previous close"
             return None
         gap = ((price - prev_close) / prev_close * 100)
-        GAP_MIN = get_gap_min()
+        GAP_MIN = get_gap_min(global_bias)
         if gap > 50 or gap < GAP_MIN:
             _last_reject_reason[0] = f"Gap {gap:.1f}% (< {GAP_MIN}% or > 50%)"
             return None
-        volume = info.get('volume', 0)
-        is_canadian = ticker in canadian_symbols
+        volume = info.get('volume') or 0
+        is_canadian = market_region == 'CA'
         vol_min = 100_000 if is_canadian else 500_000
         if volume < vol_min:
             _last_reject_reason[0] = f"Volume {volume:,} < {vol_min:,}"
             return None
-        avg_volume = info.get('averageVolume', volume)
-        vol_ratio = volume / avg_volume if avg_volume > 0 else 1
+        avg_volume = info.get('averageVolume')
+        vol_ratio = volume / avg_volume if avg_volume and avg_volume > 0 else 0.0
 
-        # === CALCUL DU SCORE AVEC CRITÈRE N°9 ===
+        # === CALCUL DU SCORE — les données absentes ne donnent aucun point ===
         score = 0
         if 5 <= gap <= 40:
             score += 1
@@ -1074,20 +1145,14 @@ def get_stock_data(ticker, rate_limited_flag):
         if float_shares is not None:
             if float_shares < 50_000_000:
                 score += 1
-        else:
-            score += 1
         beta = info.get('beta')
         if beta is not None:
             if beta > 1.0:
                 score += 1
-        else:
-            score += 1
         short_ratio = info.get('shortRatio')
         if short_ratio is not None:
             if short_ratio > 2:
                 score += 1
-        else:
-            score += 1
         rsi_50 = info.get('fiftyDayAverage', 0)
         current_close = info.get('regularMarketPreviousClose', price)
         if rsi_50 > 0 and current_close > rsi_50:
@@ -1104,7 +1169,7 @@ def get_stock_data(ticker, rate_limited_flag):
                     break
 
         if score < SCORE_MIN_ACTIONS:
-            _last_reject_reason[0] = f"Score {score}/9 < {SCORE_MIN_ACTIONS}"
+            _last_reject_reason[0] = f"Score {score}/7 < {SCORE_MIN_ACTIONS}"
             return None
         exchange = get_exchange_from_info(info)
         cap_category = get_market_cap_category(ticker)
@@ -1132,22 +1197,23 @@ def get_stock_data(ticker, rate_limited_flag):
             _last_reject_reason[0] = f"Error: {err_str[:60]}"
         return None
 
-def analyze_fnb(ticker):
+def analyze_fnb(ticker, global_bias=None):
     now_mtl = datetime.now(MONTREAL_TZ)
     market_status = is_market_closed()
 
     _last_reject_reason[0] = ""
 
-    if not ticker.endswith('.TO') and market_status in ('closed', 'us_closed'):
+    market_region = get_market_region(ticker)
+    if market_region == 'US' and market_status in ('closed', 'us_closed'):
         _last_reject_reason[0] = "Market closed (US)"
         return None
-    if ticker.endswith('.TO') and market_status in ('closed', 'ca_closed'):
+    if market_region == 'CA' and market_status in ('closed', 'ca_closed'):
         _last_reject_reason[0] = "Market closed (CA)"
         return None
 
     try:
         stock = yf.Ticker(ticker, session=HTTP_SESSION)
-        info = stock.info
+        info = stock.info or {}
         hist = stock.history(period="1mo")
         time.sleep(random.uniform(0.3, 0.5))
         if hist.empty or len(hist) < 2:
@@ -1179,16 +1245,23 @@ def analyze_fnb(ticker):
             return None
         prev_close = closes.iloc[-2]
         volume = volumes.iloc[-1] if len(volumes) > 0 else 0
-        avg_volume = volumes.mean() if len(volumes) > 0 else volume
+        avg_volume = volumes.mean() if len(volumes) > 0 else None
         if not prev_close:
             _last_reject_reason[0] = "No previous close"
             return None
         gap = ((price - prev_close) / prev_close * 100)
-        crit_gap = 0.5 <= gap <= 8
-        vol_ratio = volume / avg_volume if avg_volume > 0 else 1
+        # Conserver le seuil propre aux ETF (0,5 %) et lui appliquer
+        # uniquement l'ajustement directionnel du biais global.
+        etf_gap_min = 0.5
+        if global_bias == "Risk-on":
+            etf_gap_min = max(0.0, etf_gap_min - 0.5)
+        elif global_bias == "Risk-off":
+            etf_gap_min += 0.5
+        crit_gap = etf_gap_min <= gap <= 8
+        vol_ratio = volume / avg_volume if avg_volume is not None and avg_volume > 0 else 0.0
         crit_vol = vol_ratio > 0.9
         aum = info.get('totalAssets', 0) or info.get('assetsUnderManagement', 0)
-        crit_aum = aum > 50_000_000 if aum else True
+        crit_aum = bool(aum and aum > 50_000_000)
         rsi = None
         crit_rsi = False
         sma20 = None
@@ -1200,6 +1273,9 @@ def analyze_fnb(ticker):
             sma20 = closes.rolling(20).mean().iloc[-1]
             crit_sma = price > 0.70 * sma20
         score = sum([crit_gap, crit_vol, crit_aum, crit_rsi, crit_sma])
+        if not crit_gap:
+            _last_reject_reason[0] = f"Gap {gap:.2f}% outside [{etf_gap_min:.2f}%-8.00%] (global bias: {global_bias or 'Neutral'})"
+            return None
         if score < SCORE_MIN_FNB:
             _last_reject_reason[0] = f"Score {score}/5 < {SCORE_MIN_FNB}"
             return None
@@ -1369,7 +1445,7 @@ def _log_stock_line(ticker, data, idx, total):
         f"Spread {data.get('spread_pct', 0.0):.2f}% | "
         f"{data.get('cap_category', 'N/A')} | "
         f"{data.get('market_bias', '')} | "
-        f"Score {data['score']}/9"
+        f"Score {data['score']}/7"
     )
 
 
@@ -1457,14 +1533,14 @@ def main():
             if time.time() - START_TIME > 120:
                 print(f"\n⚠️ TIMEOUT 120s - {i}/{len(tickers_actions)} stocks processed")
                 break
-            data = get_stock_data(ticker, rate_limited_flag)
+            data = get_stock_data(ticker, rate_limited_flag, global_bias)
             analysed_actions = i + 1
             if data and data['score'] >= SCORE_MIN_OVERNIGHT_ACTIONS:
                 buys_actions.append(data)
                 _log_stock_line(ticker, data, i + 1, len(tickers_actions))
             elif data:
                 _log_stock_line(ticker, data, i + 1, len(tickers_actions))
-                print(f"   ❌ Score {data['score']}/9 < {SCORE_MIN_OVERNIGHT_ACTIONS} (Overnight)")
+                print(f"   ❌ Score {data['score']}/7 < {SCORE_MIN_OVERNIGHT_ACTIONS} (Overnight)")
             else:
                 reason = _last_reject_reason[0] or "Rejected"
                 print(f"[STOCK {i+1}/{len(tickers_actions)}] {ticker}... ❌ {reason}")
@@ -1483,7 +1559,7 @@ def main():
             if time.time() - START_TIME > 180:
                 print(f"\n⚠️ TIMEOUT 180s - {i}/{len(tickers_fnb)} ETFs processed")
                 break
-            data = analyze_fnb(ticker)
+            data = analyze_fnb(ticker, global_bias)
             analysed_fnb = i + 1
             if data and data['score'] >= SCORE_MIN_OVERNIGHT_FNB:
                 buys_fnb.append(data)
@@ -1531,7 +1607,7 @@ def main():
             message += "═" * 35 + "\n"
         
         message += f"\n🚀 <b>STOCK — Overnight Setup</b>\n"
-        message += f"📊 Scanned: {analysed_actions}/{len(tickers_actions)} | Min Score: {SCORE_MIN_OVERNIGHT_ACTIONS}/9\n"
+        message += f"📊 Scanned: {analysed_actions}/{len(tickers_actions)} | Min Score: {SCORE_MIN_OVERNIGHT_ACTIONS}/7\n"
         if buys_actions:
             best_action = sorted(buys_actions, key=lambda x: (x['score'], x['vol_ratio']), reverse=True)[0]
             b = best_action
@@ -1579,7 +1655,7 @@ def main():
                 else:
                     verdict_line = f"  ⚖️ <b>VERDICT: Poor setup</b> 🔴\n"
                 
-                message += f"\n🔹 <b>{b['ticker']}</b> ({b['exchange']}){cap_display}{spread_display} | Quality: <b>{b['score']}/9</b> | 🎯 Confidence: <b>{confidence['total']}/10</b> | {market_bias}\n"
+                message += f"\n🔹 <b>{b['ticker']}</b> ({b['exchange']}){cap_display}{spread_display} | Quality: <b>{b['score']}/7</b> | 🎯 Confidence: <b>{confidence['total']}/10</b> | {market_bias}\n"
                 message += f"  📊 GAP: {b['gap']:.1f}% | VOL: x{b['vol_ratio']:.1f}\n"
                 if sector_context['line']:
                     message += sector_context['line']
@@ -1716,7 +1792,7 @@ def main():
     
     print("=" * 50)
     print(f"🤖 NorthSentinel Pro™ - {now_mtl.strftime('%Y-%m-%d %H:%M:%S')} (Montreal)")
-    print(f"💰 Capital: {format_capital(CAPITAL)} | Min Gap: {GAP_MIN}% ({global_bias}) | Stock Score: {current_score_min_actions}/9 | ETF: {current_score_min_fnb}/5")
+    print(f"💰 Capital: {format_capital(CAPITAL)} | Min Gap: {GAP_MIN}% ({global_bias}) | Stock Score: {current_score_min_actions}/7 | ETF: {current_score_min_fnb}/5")
     if market_status in ('us_closed', 'ca_closed'):
         if market_status == 'us_closed':
             print(f"🇺🇸 US market closed — CA only")
@@ -1737,12 +1813,12 @@ def main():
         if time.time() - START_TIME > 120:
             print(f"\n⚠️ TIMEOUT 120s - {i}/{len(tickers_actions)} stocks processed")
             break
-        data = get_stock_data(ticker, rate_limited_flag)
+        data = get_stock_data(ticker, rate_limited_flag, global_bias)
         analysed_actions = i + 1
         if data:
             if post_news and data['score'] < current_score_min_actions:
                 _log_stock_line(ticker, data, i + 1, len(tickers_actions))
-                print(f"   ❌ Score {data['score']}/9 < {current_score_min_actions} (post-news)")
+                print(f"   ❌ Score {data['score']}/7 < {current_score_min_actions} (post-news)")
             else:
                 buys_actions.append(data)
                 _log_stock_line(ticker, data, i + 1, len(tickers_actions))
@@ -1764,7 +1840,7 @@ def main():
         if time.time() - START_TIME > 180:
             print(f"\n⚠️ TIMEOUT 180s - {i}/{len(tickers_fnb)} ETFs processed")
             break
-        data = analyze_fnb(ticker)
+        data = analyze_fnb(ticker, global_bias)
         analysed_fnb = i + 1
         if data:
             if post_news and data['score'] < current_score_min_fnb:
@@ -1812,7 +1888,7 @@ def main():
         message += "═" * 35 + "\n"
     
     message += f"\n🚀 <b>STOCK</b> - Best Setup\n"
-    message += f"📊 Scanned: {analysed_actions}/{len(tickers_actions)} | Min Score: {current_score_min_actions}/9\n"
+    message += f"📊 Scanned: {analysed_actions}/{len(tickers_actions)} | Min Score: {current_score_min_actions}/7\n"
     if buys_actions:
         best_action = sorted(buys_actions, key=lambda x: (x['score'], x['vol_ratio']), reverse=True)[0]
         b = best_action
@@ -1857,7 +1933,7 @@ def main():
             else:
                 verdict_line = f"  ⚖️ <b>VERDICT: Poor setup</b> 🔴\n"
             
-            message += f"\n🔹 <b>{b['ticker']}</b> ({b['exchange']}){cap_display}{spread_display} | Quality: <b>{b['score']}/9</b> | 🎯 Confidence: <b>{confidence['total']}/10</b> | {market_bias}\n"
+            message += f"\n🔹 <b>{b['ticker']}</b> ({b['exchange']}){cap_display}{spread_display} | Quality: <b>{b['score']}/7</b> | 🎯 Confidence: <b>{confidence['total']}/10</b> | {market_bias}\n"
             message += f"  📊 GAP: {b['gap']:.1f}% | VOL: x{b['vol_ratio']:.1f}\n"
             if sector_context['line']:
                 message += sector_context['line']
