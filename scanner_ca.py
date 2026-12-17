@@ -9,14 +9,11 @@
 #
 # >>> v4 — CORRECTIFS COHÉRENCE 2026-11-02 (post-diagnostic) <<<
 #   P0 — bugs bloquants :
-#     C1. return None if SHORT else None → ne rejette plus les LONGs
-#     C2. vol_ratio_min_short : 0.9 → 0.3
 #     C3. choppy_score_penalty : 1 → 0
 #     C4. SL auto-élargi au minimum au lieu d'être rejeté
 #     C5. Précision R/R : tolérance 1e-6
 #   P1 — calibration / cohérence :
 #     C6. weak_setup_max_rr : 3.5 → 4.5 ; lower_mult : 0.55 → 0.40
-#     C7. gap_min_long : 1.0 → 0.5 ; gap_min_short : -1.5 → -1.0
 #     C8. Synthetic L2 calculé AVANT calibration TP
 #     C9. RVOL x0.00 = donnée manquante (pas rejet)
 #     C10. rvol_apply_reject_after_min : 585 → 660
@@ -26,28 +23,21 @@
 #   Application de sl_mult_adj du régime (High Vol élargit le buffer)
 #
 # >>> v4.1 — CORRECTIFS BIAIS DIRECTIONNEL 2026-11-03 (post-jour 1) <<<
-#   F1. vol_ratio_min_short : 0.3 → 0.0
-#       Motif : 49 SHORTs tués au volume le 3/11 (LUN, T, LSPD, ATD, L,
 #       EMP-A, GIB-A, OTEX, DSG, CS, BAM, BN, NTR, AQN, REI-UN, QSR,
 #       GIL, TRI, ABX, K, WN, IFC, AEM, WPM, EQX, CAR-UN…). À 09:45
 #       le volume cumulé est ~4% du volume quotidien, un seuil de 0.3
 #       exige 8× le volume normal → élimination automatique.
 #       Le RVOL intraday reste seul juge de liquidité (correctement
 #       normalisé par construction).
-#   F2. gap_min_short : -1.0 → -0.5
 #       Motif : symétrie avec gap_min_long = +0.5. Avec l'ancien ratio
-#       1:2, la probabilité qu'un titre satisfasse la borne SHORT était
 #       mécaniquement deux fois plus faible que pour la borne LONG.
-#   F3. Sélection finale : best LONG + best SHORT indépendants
 #       (remplacé en v4.2/v4.3, voir F4 et F5)
 #
 # >>> v4.2 — RÈGLE DIVERSITÉ DE TYPE 2026-11-04 <<<
 #   F4. Sélection finale stricte top-down :
 #       - Scorer top 1 + top 2 (stocks + ETFs confondus par priority_score)
-#       - Si top 2 = (1 stock + 1 ETF) ET (LONG + SHORT) → envoyer les 2
 #       - Sinon (même type OU même direction) → envoyer UNIQUEMENT top 1
 #       Corrige la régression du 04/11 (ZUB.TO ETF LONG + ZEO.TO ETF
-#       SHORT = 2 same-type). Remplace l'appel à _select_best_per_direction
 #       dans main().
 #
 # >>> v4.3 — RÈGLE DIVERSITÉ DE TYPE DÉFINITIVE 2026-11-04 <<<
@@ -84,7 +74,6 @@
 #   R1. Calendrier TSX : un férié tombant un week-end est reporté au prochain
 #       jour ouvrable libre (Boxing Day 2026 -> lundi 28/12 ; 2027 -> 27 et
 #       28/12). L'ancienne règle (samedi -> vendredi) ouvrait ces jours-là.
-#   R2. Conviction SHORT : "Moderate" accepté aussi en biais Risk-off (symétrie LONG).
 #   R3. Pannes de données distinguées des rejets (data_missing) ; erreurs
 #       réseau comptées par scan (DATA_ERRORS) ; exceptions typées dans les logs.
 #   R4. Telegram : 3 tentatives, gestion du 429, repli en texte brut si le HTML
@@ -210,7 +199,7 @@ CONFIG = {
         "interval": "1m",
         "min_bars": 15,
         "lookback_bars": 30,
-        "short_window": 5,
+        "recent_window": 5,
         "medium_window": 15,
         "strong_threshold": 75,
         "supportive_threshold": 60,
@@ -223,20 +212,7 @@ CONFIG = {
         "priority_threshold_for_pair": 12.0      # INACTIF : legacy (v4.1)
     },
 
-    "direction_control": {
-        "enable_longs": True,
-        "enable_shorts": False,
-    },
-
-    "short_adjustment": {
-        "sl_widening_pct": 0.4,        # INACTIF : jamais appliqué (le SL des SHORTs n'est pas élargi)
-        "trail_widening_pct": 0.2,
-        "gap_min_short": -0.5,         # v4.1 — F2 : -1.0 → -0.5 (symétrie LONG)
-        "vol_ratio_min_short": 0.0,    # v4.1 — F1 : 0.3 → 0.0 (filtre mort)
-        "etf_gap_min_short": -0.75,
-        "price_max_short_stock": 999.0,
-        "price_max_short_etf": 999.0,
-    },
+    "direction_control": {"enable_longs": True},
 
     "regime": {
         "enabled": True,
@@ -268,7 +244,6 @@ CONFIG = {
         "enable": True,
         "counter_trend_regime_mult": {
             "Trending-Down_LONG": 0.80,
-            "Trending-Up_SHORT": 0.80,
         },
         "conviction_mult": {
             "Low": 0.85,
@@ -363,7 +338,7 @@ CONFIG = {
         "inverse_etfs": [
             "CNDI.TO", "CNDD.TO", "SCND.TO", "CFOD.TO", "NRGD.TO", "GDXD.TO",
             "SPXI.TO", "SPXD.TO", "SSPX.TO", "QQI.TO", "QQD.TO", "SQQQ.TO",
-            "SRSL.TO", "SOXS.TO", "STLT.TO",
+            "SRSL.TO", "SOXS.NE", "STLT.NE",
             "HOD.TO", "HND.TO", "GLDD.TO", "SLVD.TO", "BITI.TO"
         ],
         "etfs": [
@@ -412,27 +387,18 @@ ETF_TICKERS = CONFIG["tickers"]["etfs"]
 INVERSE_ETF_TICKERS = CONFIG["tickers"]["inverse_etfs"]
 INVERSE_ETF_SET = set(INVERSE_ETF_TICKERS)
 INVERSE_ETF_1X_SET = {"CNDI.TO", "SPXI.TO", "QQI.TO", "BITI.TO"}
-RS_CONFIG = {"benchmark": "XIC.TO", "long_window": 20, "short_window": 5,
+RS_CONFIG = {"benchmark": "XIC.TO", "long_window": 20, "recent_window": 5,
              "min_rs20": 1.0, "min_rs5": 0.0, "high_rs20": 2.0}
 _RS_BENCHMARK_CACHE = None
 _RS_CACHE = {}
 SYNTHETIC_L2_CONFIG = CONFIG["synthetic_l2"]
 REGIME_CONFIG = CONFIG["regime"]
 INTRADAY_FILTERS = CONFIG["intraday_filters"]
-DIRECTION_CONTROL = CONFIG["direction_control"]
 TP_CALIBRATION = CONFIG["tp_calibration"]
 SCHED_CONFIG = CONFIG["scheduling"]
 ROBUST_CONFIG = CONFIG["data_robustness"]
 SIZING_CONFIG = CONFIG["position_sizing"]
 
-SHORT_ADJ = CONFIG["short_adjustment"]
-SHORT_SL_WIDENING = SHORT_ADJ["sl_widening_pct"]
-SHORT_TRAIL_WIDENING = SHORT_ADJ["trail_widening_pct"]
-SHORT_GAP_MIN = SHORT_ADJ["gap_min_short"]
-SHORT_VOL_MIN = SHORT_ADJ["vol_ratio_min_short"]
-SHORT_ETF_GAP_MIN = SHORT_ADJ["etf_gap_min_short"]
-SHORT_PRICE_MAX_STOCK = SHORT_ADJ.get("price_max_short_stock", 999.0)
-SHORT_PRICE_MAX_ETF = SHORT_ADJ.get("price_max_short_etf", 999.0)
 
 _TP_SOURCE_ABBR = {
     "VWAP": "VWAP",
@@ -791,7 +757,6 @@ def _default_regime():
         "score_min_stock_adj": 0,
         "score_min_etf_adj": 0,
         "gap_min_long_adj": 0.0,
-        "gap_min_short_adj": 0.0,
         "sl_mult_adj": 1.0,
         "tp_mult_adj": 1.0
     }
@@ -865,13 +830,10 @@ def detect_market_regime(verbose=True):
         score_min_stock_adj = 0
         score_min_etf_adj = 0
         gap_min_long_adj = 0.0
-        gap_min_short_adj = 0.0
         sl_mult_adj = 1.0
         tp_mult_adj = 1.0
 
-        if regime == "Trending-Up":
-            gap_min_short_adj = gap_penalty
-        elif regime == "Trending-Down":
+        if regime == "Trending-Down":
             gap_min_long_adj = gap_penalty
         elif regime == "Choppy-Volatile":
             score_min_stock_adj = REGIME_CONFIG["choppy_score_penalty"]
@@ -899,7 +861,6 @@ def detect_market_regime(verbose=True):
             "score_min_stock_adj": score_min_stock_adj,
             "score_min_etf_adj": score_min_etf_adj,
             "gap_min_long_adj": gap_min_long_adj,
-            "gap_min_short_adj": gap_min_short_adj,
             "sl_mult_adj": round(sl_mult_adj, 2),
             "tp_mult_adj": round(tp_mult_adj, 2)
         }
@@ -935,10 +896,8 @@ def get_timing_penalty():
 def get_counter_trend_tp_mult(direction, regime_name):
     if not TP_CALIBRATION.get("enable", True):
         return 1.0
-    if regime_name == "Trending-Down" and direction == "LONG":
+    if regime_name == "Trending-Down":
         return float(TP_CALIBRATION["counter_trend_regime_mult"].get("Trending-Down_LONG", 0.80))
-    if regime_name == "Trending-Up" and direction == "SHORT":
-        return float(TP_CALIBRATION["counter_trend_regime_mult"].get("Trending-Up_SHORT", 0.80))
     return 1.0
 
 def get_conviction_tp_mult(conviction_label):
@@ -1076,10 +1035,10 @@ def calculate_synthetic_l2(ticker, direction, current_price, spread_pct, vwap=No
         clv = calculate_candle_flow(hist)
         total_volume = volume.sum()
         flow = float((clv * volume).sum() / total_volume) if total_volume > 0 else 0.0
-        short_window = SYNTHETIC_L2_CONFIG["short_window"]
+        recent_window = SYNTHETIC_L2_CONFIG["recent_window"]
         medium_window = SYNTHETIC_L2_CONFIG["medium_window"]
-        recent_volume = volume.tail(short_window).mean()
-        previous_volume = volume.iloc[-medium_window:-short_window].mean()
+        recent_volume = volume.tail(recent_window).mean()
+        previous_volume = volume.iloc[-medium_window:-recent_window].mean()
         volume_acceleration = recent_volume / previous_volume if previous_volume and previous_volume > 0 else 1.0
         volume_acceleration = clamp(volume_acceleration, 0.0, 5.0)
         momentum_period = min(5, len(close) - 1)
@@ -1087,24 +1046,18 @@ def calculate_synthetic_l2(ticker, direction, current_price, spread_pct, vwap=No
         momentum_pct = ((close.iloc[-1] - old_price) / old_price) * 100 if old_price > 0 else 0.0
         recent_returns = close.pct_change().dropna().tail(8)
         if len(recent_returns) > 0:
-            aligned = (recent_returns > 0).mean() if direction == "LONG" else (recent_returns < 0).mean()
+            aligned = (recent_returns > 0).mean()
             persistence = float(aligned)
         else:
             persistence = 0.5
         vwap_alignment = 0.0
         if vwap and vwap > 0:
             distance_vwap = ((current_price - vwap) / vwap) * 100
-            if direction == "LONG":
-                vwap_alignment = 1.0 if distance_vwap >= 0.5 else 0.5 if distance_vwap >= 0 else 0.0 if distance_vwap >= -0.5 else -1.0
-            else:
-                vwap_alignment = 1.0 if distance_vwap <= -0.5 else 0.5 if distance_vwap <= 0 else 0.0 if distance_vwap <= 0.5 else -1.0
+            vwap_alignment = 1.0 if distance_vwap >= 0.5 else 0.5 if distance_vwap >= 0 else 0.0 if distance_vwap >= -0.5 else -1.0
         poc_alignment = 0.0
         if poc and poc > 0:
             distance_poc = ((current_price - poc) / poc) * 100
-            if direction == "LONG":
-                poc_alignment = 1.0 if distance_poc >= 0.5 else 0.5 if distance_poc >= 0 else 0.0 if distance_poc >= -0.5 else -1.0
-            else:
-                poc_alignment = 1.0 if distance_poc <= -0.5 else 0.5 if distance_poc <= 0 else 0.0 if distance_poc <= 0.5 else -1.0
+            poc_alignment = 1.0 if distance_poc >= 0.5 else 0.5 if distance_poc >= 0 else 0.0 if distance_poc >= -0.5 else -1.0
         if spread_pct <= 0.10:
             spread_quality = 1.0
         elif spread_pct <= 0.25:
@@ -1119,11 +1072,11 @@ def calculate_synthetic_l2(ticker, direction, current_price, spread_pct, vwap=No
         recent_low = hist["Low"].tail(10).min()
         range_size = recent_high - recent_low
         position_in_range = (current_price - recent_low) / range_size if range_size > 0 else 0.5
-        breakout_pressure = position_in_range if direction == "LONG" else 1.0 - position_in_range
+        breakout_pressure = position_in_range
         breakout_pressure = clamp(breakout_pressure, 0.0, 1.0)
 
         score = 50.0
-        directional_flow = flow if direction == "LONG" else -flow
+        directional_flow = flow
         score += clamp(directional_flow, -1, 1) * 15
         if volume_acceleration >= 2.0:
             score += 10
@@ -1133,7 +1086,7 @@ def calculate_synthetic_l2(ticker, direction, current_price, spread_pct, vwap=No
             score += 4
         elif volume_acceleration < 0.7:
             score -= 5
-        directional_momentum = momentum_pct if direction == "LONG" else -momentum_pct
+        directional_momentum = momentum_pct
         if directional_momentum >= 1.0:
             score += 10
         elif directional_momentum >= 0.5:
@@ -1194,7 +1147,6 @@ def calculate_institutional_interest(info, price, vol_ratio, gap, direction):
         score += 2
     elif vol_ratio > 1.5 and sma50 and price > sma50:
         score += 1
-    if short_ratio > 4 and direction == "SHORT":
         score += 1
     score = min(score, 10)
     if held_missing:
@@ -1265,24 +1217,16 @@ def _green_count_for_conviction(direction, gap, vol_ratio, vwap, entry_price,
             "poc": poc, "synthetic_l2_score": synthetic_l2_score})
     green = 0
     gap_threshold = 1.5 if is_inverse_1x else 2.0
-    if direction == "LONG":
-        if gap >= gap_threshold and vol_ratio >= 1.5: green += 1
-        if vwap is not None and vwap > 0 and abs(entry_price-vwap)/vwap <= 0.005: green += 1
-        if inst_interest >= 7: green += 1
-        if poc is not None and entry_price >= poc*0.99: green += 1
-        if synthetic_l2_score >= SYNTHETIC_L2_CONFIG["strong_threshold"]: green += 1
-    else:
-        if gap <= -gap_threshold and vol_ratio >= 1.5: green += 1
-        if vwap is not None and entry_price < vwap*0.998: green += 1
-        if inst_interest >= 7: green += 1
-        if poc is not None and entry_price <= poc*1.01: green += 1
-        if synthetic_l2_score >= SYNTHETIC_L2_CONFIG["strong_threshold"]: green += 1
+    if gap >= gap_threshold and vol_ratio >= 1.5: green += 1
+    if vwap is not None and vwap > 0 and abs(entry_price-vwap)/vwap <= 0.005: green += 1
+    if inst_interest >= 7: green += 1
+    if poc is not None and entry_price >= poc*0.99: green += 1
+    if synthetic_l2_score >= SYNTHETIC_L2_CONFIG["strong_threshold"]: green += 1
     return green
 
 
 def count_green_criteria(data):
     """Compte les 5 critères verts existants, sans appliquer le biais de marché."""
-    direction = data["direction"]
     gap = data["gap"]
     vol_ratio = data["vol_ratio"]
     vwap = data.get("vwap")
@@ -1292,28 +1236,16 @@ def count_green_criteria(data):
     synthetic_l2_score = data.get("synthetic_l2_score", 50)
 
     green_count = 0
-    if direction == "LONG":
-        if gap >= 3.0 and vol_ratio >= 1.5:
-            green_count += 1
-        if vwap is not None and abs(entry_price - vwap) / vwap <= 0.005:
-            green_count += 1
-        if inst_interest >= 7:
-            green_count += 1
-        if poc is not None and entry_price >= poc * 0.99:
-            green_count += 1
-        if synthetic_l2_score >= SYNTHETIC_L2_CONFIG["strong_threshold"]:
-            green_count += 1
-    else:
-        if gap <= -3.0 and vol_ratio >= 1.5:
-            green_count += 1
-        if vwap is not None and entry_price < vwap * 0.998:
-            green_count += 1
-        if inst_interest >= 7:
-            green_count += 1
-        if poc is not None and entry_price <= poc * 1.01:
-            green_count += 1
-        if synthetic_l2_score >= SYNTHETIC_L2_CONFIG["strong_threshold"]:
-            green_count += 1
+    if gap >= 3.0 and vol_ratio >= 1.5:
+        green_count += 1
+    if vwap is not None and abs(entry_price - vwap) / vwap <= 0.005:
+        green_count += 1
+    if inst_interest >= 7:
+        green_count += 1
+    if poc is not None and entry_price >= poc * 0.99:
+        green_count += 1
+    if synthetic_l2_score >= SYNTHETIC_L2_CONFIG["strong_threshold"]:
+        green_count += 1
     return green_count
 
 
@@ -1325,11 +1257,11 @@ def calculate_conviction(direction, gap, vol_ratio, vwap, entry_price, inst_inte
     green_count = _green_count_for_conviction(direction, gap, vol_ratio, vwap,
         entry_price, inst_interest, poc, synthetic_l2_score,
         is_inverse_etf=is_inverse_etf, is_inverse_1x=is_inverse_1x)
-    if is_inverse_etf and bias == "Risk-off" and direction == "LONG":
+    if is_inverse_etf and bias == "Risk-off":
         if green_count >= 4: return "High", "🟢"
         if green_count >= 3: return "Moderate", "🔵"
         return "Low", "🟡"
-    if direction == "LONG" and bias == "Risk-off":
+    if bias == "Risk-off":
         # En marché baissier, une action doit démontrer une surperformance
         # mesurée sur les deux horizons; RS manquante = aucune promotion.
         if not rs_valid or rs20 is None or rs5 is None:
@@ -1338,12 +1270,8 @@ def calculate_conviction(direction, gap, vol_ratio, vwap, entry_price, inst_inte
             if green_count >= 5 and rs20 >= RS_CONFIG["high_rs20"]: return "High", "🟢"
             if green_count >= 4: return "Moderate", "🔵"
         return "Low", "🟡"
-    if direction == "LONG":
-        if green_count >= 4 and bias in ["Neutral", "Risk-on"]: return "High", "🟢"
-        if green_count >= 3 and bias in ["Neutral", "Risk-on"]: return "Moderate", "🔵"
-    else:
-        if green_count >= 4 and bias in ["Neutral", "Risk-off"]: return "High", "🟢"
-        if green_count >= 3 and bias in ["Neutral", "Risk-off"]: return "Moderate", "🔵"
+    if green_count >= 4 and bias in ["Neutral", "Risk-on"]: return "High", "🟢"
+    if green_count >= 3 and bias in ["Neutral", "Risk-on"]: return "Moderate", "🔵"
     return "Low", "🟡"
 
 def get_verdict(confidence):
@@ -1393,11 +1321,9 @@ def calculate_priority_score(data, market_bias, is_etf=False):
 
     bias_score = 0.0
     clean_bias = market_bias.replace("⚪ ", "").replace("🟢 ", "").replace("🔴 ", "").strip()
-    if data["direction"] == "LONG" and clean_bias == "Risk-on":
+    if clean_bias == "Risk-on":
         bias_score = 0.5
-    elif data["direction"] == "SHORT" and clean_bias == "Risk-off":
-        bias_score = 0.5
-    elif (data["direction"] == "LONG" and clean_bias == "Risk-off") or (data["direction"] == "SHORT" and clean_bias == "Risk-on"):
+    elif clean_bias == "Risk-off":
         bias_score = -0.5
 
     l2_component = l2_confirmation_bonus(l2_score)
@@ -1608,14 +1534,13 @@ def _intraday_atr(hist, period=14):
         return None
 
 def detect_setup_structure(hist, price, direction, gap, vwap=None, poc=None):
+    """Détecte exclusivement une structure de continuation haussière LONG."""
     if hist is None or len(hist) < 10 or price <= 0:
         return None
     look = hist.tail(TECH_STRUCTURE_CONFIG.get("lookback_bars", 48))
     high_n = float(look["High"].tail(20).max())
     low_n = float(look["Low"].tail(20).min())
     high_10 = float(look["High"].tail(10).max())
-    low_10 = float(look["Low"].tail(10).min())
-    recent_high = float(look["High"].tail(6).max())
     recent_low = float(look["Low"].tail(6).min())
     atr = _intraday_atr(look)
     if atr is None or atr <= 0:
@@ -1624,56 +1549,30 @@ def detect_setup_structure(hist, price, direction, gap, vwap=None, poc=None):
     tol = TECH_STRUCTURE_CONFIG.get("breakout_tolerance_pct", 0.35) / 100.0
     sr_tol = TECH_STRUCTURE_CONFIG.get("support_resistance_tolerance_pct", 0.50) / 100.0
 
-    if direction == "LONG":
-        if price >= high_10 * (1 - tol):
-            setup_type = "BREAKOUT"
-            structure = min(high_10, recent_low if recent_low < price else high_10)
-            invalidation = recent_low
-        elif vwap and price >= vwap and abs(price-vwap)/price <= sr_tol:
-            setup_type = "PULLBACK / CONTINUATION"
-            invalidation = recent_low
-            structure = vwap
-        elif poc and price >= poc and abs(price-poc)/price <= sr_tol:
-            setup_type = "SUPPORT / CONTINUATION"
-            invalidation = recent_low
-            structure = poc
-        else:
-            setup_type = "GAP CONTINUATION"
-            invalidation = recent_low
-            structure = low_n
-        return {
-            "setup_type": setup_type,
-            "structure_level": float(structure),
-            "invalidation_level": float(invalidation),
-            "recent_high": high_n,
-            "recent_low": low_n,
-            "atr": atr,
-        }
+    if price >= high_10 * (1 - tol):
+        setup_type = "BREAKOUT"
+        structure = min(high_10, recent_low if recent_low < price else high_10)
+        invalidation = recent_low
+    elif vwap and price >= vwap and abs(price-vwap)/price <= sr_tol:
+        setup_type = "PULLBACK / CONTINUATION"
+        invalidation = recent_low
+        structure = vwap
+    elif poc and price >= poc and abs(price-poc)/price <= sr_tol:
+        setup_type = "SUPPORT / CONTINUATION"
+        invalidation = recent_low
+        structure = poc
     else:
-        if price <= low_10 * (1 + tol):
-            setup_type = "BREAKDOWN"
-            structure = max(low_10, recent_high if recent_high > price else low_10)
-            invalidation = recent_high
-        elif vwap and price <= vwap and abs(price-vwap)/price <= sr_tol:
-            setup_type = "PULLBACK / CONTINUATION"
-            invalidation = recent_high
-            structure = vwap
-        elif poc and price <= poc and abs(price-poc)/price <= sr_tol:
-            setup_type = "RESISTANCE / CONTINUATION"
-            invalidation = recent_high
-            structure = poc
-        else:
-            setup_type = "GAP CONTINUATION"
-            invalidation = recent_high
-            structure = high_n
-        return {
-            "setup_type": setup_type,
-            "structure_level": float(structure),
-            "invalidation_level": float(invalidation),
-            "recent_high": high_n,
-            "recent_low": low_n,
-            "atr": atr,
-        }
+        setup_type = "GAP CONTINUATION"
+        invalidation = recent_low
+        structure = low_n
+    return {
+        "setup_type": setup_type,
+        "structure_level": float(structure),
+        "invalidation_level": float(invalidation),
+        "recent_high": high_n,
+        "recent_low": low_n,
+        "atr": atr,
+    }
 
 def calculate_structural_sl(entry, direction, structure, regime_sl_mult=1.0):
     if not structure or entry <= 0:
@@ -1685,10 +1584,7 @@ def calculate_structural_sl(entry, direction, structure, regime_sl_mult=1.0):
 
     buffer = atr * float(TECH_STRUCTURE_CONFIG.get("structure_buffer_atr", 0.35)) * regime_sl_mult
 
-    if direction == "LONG":
-        raw_stop = float(invalidation) - buffer
-    else:
-        raw_stop = float(invalidation) + buffer
+    raw_stop = float(invalidation) - buffer
 
     min_sl_pct = float(TECH_STRUCTURE_CONFIG.get("min_sl_pct", 0.35))
     min_sl_atr = float(TECH_STRUCTURE_CONFIG.get("min_sl_atr", 0.55))
@@ -1696,14 +1592,9 @@ def calculate_structural_sl(entry, direction, structure, regime_sl_mult=1.0):
     min_dist_price_atr = atr * min_sl_atr
     min_dist = max(min_dist_price_pct, min_dist_price_atr)
 
-    if direction == "LONG":
-        stop = min(raw_stop, entry - min_dist)
-        if stop <= 0 or stop >= entry:
-            return None
-    else:
-        stop = max(raw_stop, entry + min_dist)
-        if stop <= entry:
-            return None
+    stop = min(raw_stop, entry - min_dist)
+    if stop <= 0 or stop >= entry:
+        return None
 
     sl_dist = abs(entry - stop)
     sl_pct = sl_dist / entry * 100.0
@@ -1761,14 +1652,9 @@ def _build_tp_candidates(entry, direction, vwap, poc, structure_hist,
                 candidates.append((float(v), label))
 
     for delta in (0.10, 0.25, 0.50, 1.00, 5.00, 10.00):
-        if direction == "LONG":
-            c = round(entry / delta) * delta
-            if c <= entry:
-                c += delta
-        else:
-            c = round(entry / delta) * delta
-            if c >= entry:
-                c -= delta
+        c = round(entry / delta) * delta
+        if c <= entry:
+            c += delta
         if c > 0:
             candidates.append((float(c), f"Round{delta}"))
 
@@ -1808,14 +1694,9 @@ def compute_structural_tp(entry, sl_price, direction, atr_tp_pct, candidates,
     for price, label in candidates:
         if price is None or price <= 0:
             continue
-        if direction == "LONG":
-            if price <= entry:
-                continue
-            dist_pct = (price - entry) / entry * 100
-        else:
-            if price >= entry:
-                continue
-            dist_pct = (entry - price) / entry * 100
+        if price <= entry:
+            continue
+        dist_pct = (price - entry) / entry * 100
 
         if dist_pct < effective_min_dist_pct:
             continue
@@ -1834,14 +1715,9 @@ def compute_structural_tp(entry, sl_price, direction, atr_tp_pct, candidates,
         for price, label in candidates:
             if price is None or price <= 0:
                 continue
-            if direction == "LONG":
-                if price <= entry:
-                    continue
-                dist_pct = (price - entry) / entry * 100
-            else:
-                if price >= entry:
-                    continue
-                dist_pct = (entry - price) / entry * 100
+            if price <= entry:
+                continue
+            dist_pct = (price - entry) / entry * 100
 
             if dist_pct < effective_min_dist_pct:
                 continue
@@ -1973,14 +1849,10 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
         gap = ((price - prev_close) / prev_close) * 100
 
         gap_min_long = 0.5 + regime.get("gap_min_long_adj", 0.0)
-        gap_max_short = SHORT_GAP_MIN - regime.get("gap_min_short_adj", 0.0)
 
         score = 0
         if gap_min_long <= gap <= 40:
             direction = "LONG"
-            score += 1
-        elif -40 <= gap <= gap_max_short:
-            direction = "SHORT"
             score += 1
         else:
             if verbose:
@@ -1988,37 +1860,16 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
             reject_stats["gap"] = reject_stats.get("gap", 0) + 1
             return None
 
-        if direction == "LONG" and not DIRECTION_CONTROL.get("enable_longs", True):
-            if verbose:
-                print("  ❌ LONG désactivé via direction_control", flush=True)
-            reject_stats["direction"] = reject_stats.get("direction", 0) + 1
-            return None
-        if direction == "SHORT" and not DIRECTION_CONTROL.get("enable_shorts", True):
-            if verbose:
-                print("  ❌ SHORT désactivé via direction_control", flush=True)
-            reject_stats["direction"] = reject_stats.get("direction", 0) + 1
-            return None
-        if direction == "SHORT" and price > SHORT_PRICE_MAX_STOCK:
-            if verbose:
-                print(f"  ❌ SHORT: prix {price:.2f}$ > {SHORT_PRICE_MAX_STOCK:.0f}$ (limite absolue)", flush=True)
-            reject_stats["price_limits"] = reject_stats.get("price_limits", 0) + 1
-            return None
 
         volume = info.get("volume", 0)
         avg_vol = info.get("averageVolume", volume)
         vol_ratio = volume / avg_vol if avg_vol > 0 else 1
 
-        # v4.1 — F1 : plus de rejet volume dur. Le RVOL intraday est le
-        # seul juge de liquidité (correctement normalisé par construction).
-        # Le point bonus pour vol_ratio > threshold reste attribué aux SHORTs
-        # au-dessus de SHORT_VOL_MIN (= 0.0 désormais, donc toujours).
-        # v4.5 — R7 : interrupteurs data_robustness (désactivés par défaut)
+        # v4.5 — R7 : interrupteurs data_robustness.
         vol_point_deferred = bool(ROBUST_CONFIG.get("rvol_for_volume_signals", False))
         free_pts = bool(ROBUST_CONFIG.get("missing_data_gives_point", True))
-        if not vol_point_deferred:
-            vol_threshold = SHORT_VOL_MIN if direction == "SHORT" else 0.0
-            if vol_ratio > vol_threshold:
-                score += 1
+        if not vol_point_deferred and vol_ratio > 0.0:
+            score += 1
 
         float_shares = info.get("floatShares")
         if float_shares is not None and float_shares < 100_000_000:
@@ -2043,7 +1894,7 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
                 score += 1
         sma50 = info.get("fiftyDayAverage")
         if sma50:
-            if (direction == "LONG" and price > sma50) or (direction == "SHORT" and price < sma50):
+            if price > sma50:
                 score += 1
         # v4.4 — P2 : sortie anticipée. La news ne peut valoir qu'UN point
         # (+1 max) : si score + 1 < minimum, le ticker est perdu d'avance.
@@ -2059,16 +1910,10 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
         if news:
             for n in news[:3]:
                 sent = analyze_sentiment(n["title"])
-                if direction == "LONG" and sent >= 1:
+                if sent >= 1:
                     score += 1
                     break
-                elif direction == "SHORT" and sent <= -1:
-                    score += 1
-                    break
-                elif direction == "LONG" and sent <= -2:
-                    score -= 1
-                    break
-                elif direction == "SHORT" and sent >= 2:
+                elif sent <= -2:
                     score -= 1
                     break
 
@@ -2095,7 +1940,7 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
 
         vol_signal = vol_ratio
         if vol_point_deferred:
-            if rvol is None or rvol >= INTRADAY_FILTERS.get("rvol_weak_threshold", 0.8):
+            if rvol is not None and rvol >= INTRADAY_FILTERS.get("rvol_weak_threshold", 0.8):
                 score += 1
             vol_signal = rvol if rvol is not None else vol_ratio
             if score < effective_score_min:
@@ -2146,8 +1991,6 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
         tp_ref_adj, trail_adj = adjust_risk_with_factors(
             tp_ref, spread_pct, vol_signal, cap_category, gap, held_pct
         )
-        if direction == "SHORT":
-            trail_adj += SHORT_TRAIL_WIDENING
 
         sl_final = validate_sl_bounds_only(structural_sl)
         if sl_final is None:
@@ -2238,12 +2081,8 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
                 reject_stats["atr_cap"] = reject_stats.get("atr_cap", 0) + 1
                 return None
 
-        if direction == "LONG":
-            tp_mult = 1 + tp_final / 100
-            sl_mult = 1 - sl_final / 100
-        else:
-            tp_mult = 1 - tp_final / 100
-            sl_mult = 1 + sl_final / 100
+        tp_mult = 1 + tp_final / 100
+        sl_mult = 1 - sl_final / 100
         trail_base = 2.5 if score >= 8 else 3.0 if score >= 6 else 4.0
         trail = compute_coherent_trailing(trail_base, trail_adj, sl_final)
 
@@ -2340,31 +2179,14 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
             gap_min_long = 0.35 if is_inverse_1x else 0.50
         else:
             gap_min_long = 0.5 + regime.get("gap_min_long_adj", 0.0)
-        gap_max_short = SHORT_ETF_GAP_MIN - regime.get("gap_min_short_adj", 0.0)
-
         score = 0
         if gap_min_long <= gap <= 8:
             direction = "LONG"
-            score += 1
-        elif -8 <= gap <= gap_max_short:
-            direction = "SHORT"
             score += 1
         else:
             reject_stats["gap"] = reject_stats.get("gap", 0) + 1
             return None
 
-        if direction == "LONG" and not DIRECTION_CONTROL.get("enable_longs", True):
-            print(f"  ❌ ETF {ticker}: LONG désactivé via direction_control", flush=True)
-            reject_stats["direction"] = reject_stats.get("direction", 0) + 1
-            return None
-        if direction == "SHORT" and not DIRECTION_CONTROL.get("enable_shorts", True):
-            print(f"  ❌ ETF {ticker}: SHORT désactivé via direction_control", flush=True)
-            reject_stats["direction"] = reject_stats.get("direction", 0) + 1
-            return None
-        if direction == "SHORT" and price > SHORT_PRICE_MAX_ETF:
-            print(f"  ❌ ETF {ticker}: SHORT prix {price:.2f}$ > {SHORT_PRICE_MAX_ETF:.0f}$", flush=True)
-            reject_stats["price_limits"] = reject_stats.get("price_limits", 0) + 1
-            return None
 
         etf_vol_deferred = bool(ROBUST_CONFIG.get("rvol_for_volume_signals", False))
         if not etf_vol_deferred and vol_ratio > 0.3:
@@ -2378,9 +2200,7 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
         if len(closes) >= 20:
             sma20 = closes.rolling(20).mean().iloc[-1]
             if sma20:
-                if direction == "LONG" and price > 0.7 * sma20:
-                    score += 1
-                elif direction == "SHORT" and price < 1.3 * sma20:
+                if price > 0.7 * sma20:
                     score += 1
 
         # v4.4 — P2 : filtre de score AVANT le téléchargement de structure 5 min
@@ -2406,7 +2226,7 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
 
         vol_signal = vol_ratio
         if etf_vol_deferred:
-            if rvol is None or rvol >= INTRADAY_FILTERS.get("rvol_weak_threshold", 0.8):
+            if rvol is not None and rvol >= INTRADAY_FILTERS.get("rvol_weak_threshold", 0.8):
                 score += 1
             vol_signal = rvol if rvol is not None else vol_ratio
             if score < effective_score_min:
@@ -2456,8 +2276,6 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
         tp_ref_adj, trail_adj = adjust_risk_with_factors(
             tp_ref, spread_pct, vol_signal, "Large Cap", gap, held_pct
         )
-        if direction == "SHORT":
-            trail_adj += SHORT_TRAIL_WIDENING
 
         sl_final = validate_sl_bounds_only(structural_sl)
         if sl_final is None:
@@ -2535,12 +2353,8 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
                 reject_stats["atr_cap"] = reject_stats.get("atr_cap", 0) + 1
                 return None
 
-        if direction == "LONG":
-            tp_mult = 1 + tp_final / 100
-            sl_mult = 1 - sl_final / 100
-        else:
-            tp_mult = 1 - tp_final / 100
-            sl_mult = 1 + sl_final / 100
+        tp_mult = 1 + tp_final / 100
+        sl_mult = 1 - sl_final / 100
         trail = compute_coherent_trailing(3.0, trail_adj, sl_final)
 
         return {
@@ -2634,24 +2448,15 @@ def build_setup_message(data, is_etf=False, bias="⚪ Neutral", rank="1/1", regi
     trail_pct = data.get("trail_pct", 0.0)
     tp_source = data.get("tp_source", None)
 
-    if direction == "LONG":
-        tp = round(entry * (1 + tp_pct / 100), 2)
-        sl = round(entry * (1 - sl_pct / 100), 2)
-        gain_display = f"+{tp_pct:.1f}%"
-        loss_display = f"-{sl_pct:.1f}%"
-    else:
-        tp = round(entry * (1 - tp_pct / 100), 2)
-        sl = round(entry * (1 + sl_pct / 100), 2)
-        gain_display = f"-{tp_pct:.1f}%"
-        loss_display = f"+{sl_pct:.1f}%"
+    tp = round(entry * (1 + tp_pct / 100), 2)
+    sl = round(entry * (1 - sl_pct / 100), 2)
+    gain_display = f"+{tp_pct:.1f}%"
+    loss_display = f"-{sl_pct:.1f}%"
 
     base_qty = calculate_quantity(entry, sl, CAPITAL, RISK_PER_TRADE, MAX_CAPITAL_PER_POSITION)
     unit_label = "shares" if not is_etf else "units"
 
-    if direction == "LONG":
-        trail_price = round(entry * (1 - trail_pct / 100), 2)
-    else:
-        trail_price = round(entry * (1 + trail_pct / 100), 2)
+    trail_price = round(entry * (1 - trail_pct / 100), 2)
 
     spread_display = ""
     if data.get("spread_pct", 0) > 0:
@@ -2661,7 +2466,7 @@ def build_setup_message(data, is_etf=False, bias="⚪ Neutral", rank="1/1", regi
     gap_display = f"{data.get('gap', 0.0):+.2f}%"
 
     verdict_text, verdict_emoji = get_verdict(data["confidence"])
-    direction_emoji = "📈 LONG" if direction == "LONG" else "📉 SHORT"
+    direction_emoji = "📈 LONG"
 
     inst = data.get("inst_interest", 0)
     inst_label = "High" if inst >= 7 else "Moderate" if inst >= 4 else "Low"
@@ -2716,10 +2521,9 @@ def build_setup_message(data, is_etf=False, bias="⚪ Neutral", rank="1/1", regi
     msg += f"  🏁 TP: ${format_price(tp)} ({gain_display}){tp_tag}\n"
     msg += f"  🛑 STOP LOSS: ${format_price(sl)} ({loss_display})\n"
     msg += f"  🔄 TRAILING STOP: ${format_price(trail_price)} → {trail_pct:.1f}%\n"
-    if direction == "LONG":
-        risk_1r = abs(entry - sl)
-        trigger_1r = round(entry + risk_1r, 2)
-        msg += f"  🛡️ BREAKEVEN (+1R): ${format_price(trigger_1r)} → déplacer manuellement le SL à ${format_price(entry)}\n"
+    risk_1r = abs(entry - sl)
+    trigger_1r = round(entry + risk_1r, 2)
+    msg += f"  🛡️ BREAKEVEN (+1R): ${format_price(trigger_1r)} → déplacer manuellement le SL à ${format_price(entry)}\n"
     flat_h, flat_m = get_intraday_flat_cutoff()
     msg += f"  📊 R/R → {rr_tp:.1f}:1 | Min. régime: {min_rr:.1f}:1\n"
 
@@ -2769,139 +2573,26 @@ def _print_reject_stats(stats, label):
         detail = " ".join(f"{k}={v}" for k, v in gaps.items())
         print(f"  📉 Données manquantes {label} (non-rejets): {detail}", flush=True)
 
-def _select_best_per_direction(stocks_results, etfs_results, market_bias):
-    """v4.1 — F3 (legacy, non utilisée depuis v4.2).
-    Conservée pour référence : remplacée dans main() par
-    _select_top_candidates_with_diversity_rules."""
-    best_long = None
-    best_long_is_etf = False
-    best_long_ps = float("-inf")
-
-    best_short = None
-    best_short_is_etf = False
-    best_short_ps = float("-inf")
-
-    for cand in stocks_results:
-        ps = calculate_priority_score(cand, market_bias, False)
-        if cand["direction"] == "LONG" and ps > best_long_ps:
-            best_long, best_long_is_etf, best_long_ps = cand, False, ps
-        elif cand["direction"] == "SHORT" and ps > best_short_ps:
-            best_short, best_short_is_etf, best_short_ps = cand, False, ps
-
-    for cand in etfs_results:
-        ps = calculate_priority_score(cand, market_bias, True)
-        if cand["direction"] == "LONG" and ps > best_long_ps:
-            best_long, best_long_is_etf, best_long_ps = cand, True, ps
-        elif cand["direction"] == "SHORT" and ps > best_short_ps:
-            best_short, best_short_is_etf, best_short_ps = cand, True, ps
-
-    selected_items = []
-    if best_long is not None:
-        selected_items.append((best_long, best_long_is_etf))
-    if best_short is not None:
-        selected_items.append((best_short, best_short_is_etf))
-    return selected_items
-
 def _select_top_candidates_with_diversity_rules(stocks_results, etfs_results, market_bias):
-    """v4.4 — Sélection des meilleurs candidats avec diversité stock/ETF.
+    """Sélection LONG-only : meilleur stock et meilleur ETF, si disponibles.
 
-    Priorités :
-      1. Meilleure paire stock + ETF en directions opposées (LONG/SHORT).
-      2. À défaut, meilleure paire stock + ETF dans la même direction.
-      3. À défaut de paire mixte, meilleur candidat individuel, tous types confondus.
-
-    Les scores de priorité existants sont conservés. Parmi les paires admissibles,
-    on maximise la somme des deux scores ; en cas d'égalité, l'ordre de classement
-    initial (score individuel décroissant) départage les paires de façon stable.
-    Les filtres d'éligibilité en amont ne sont pas modifiés.
+    Le classement de priorité existant est conservé. Comme tous les candidats
     """
-    scored = []
-    for c in stocks_results:
-        scored.append((calculate_priority_score(c, market_bias, False), c, False))
-    for c in etfs_results:
-        scored.append((calculate_priority_score(c, market_bias, True), c, True))
+    selected = []
+    for candidates, is_etf, label in ((stocks_results, False, "stock"), (etfs_results, True, "ETF")):
+        # Garde-fou final : seul un candidat LONG peut entrer dans la sélection.
+        candidates = [c for c in candidates if c.get("direction") == "LONG"]
+        if not candidates:
+            continue
+        ranked = [(calculate_priority_score(c, market_bias, is_etf), c) for c in candidates]
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        priority, best = ranked[0]
+        print(f"     🎯 Meilleur {label} LONG retenu : {best['ticker']} ({priority:.1f})", flush=True)
+        selected.append((best, is_etf))
+    if not selected:
+        print("     ℹ️ Aucun candidat LONG admissible.", flush=True)
+    return selected
 
-    if not scored:
-        return []
-
-    # Tri stable : conserve l'ordre d'arrivée en cas d'égalité de score.
-    scored.sort(key=lambda x: x[0], reverse=True)
-    best_ps, best, best_is_etf = scored[0]
-
-    if len(scored) == 1:
-        print(
-            f"     🎯 1 seul candidat admissible → single setup : "
-            f"{best['ticker']} {best['direction']} ({best_ps:.1f})",
-            flush=True
-        )
-        return [(best, best_is_etf)]
-
-    # Les paires sont recherchées dans TOUTE la liste, pas uniquement dans le top 2.
-    opposite_pair = None
-    opposite_pair_total = float("-inf")
-    for i, first in enumerate(scored):
-        for second in scored[i + 1:]:
-            first_ps, first_cand, first_is_etf = first
-            second_ps, second_cand, second_is_etf = second
-            if first_is_etf == second_is_etf:
-                continue
-            if first_cand.get("direction") == second_cand.get("direction"):
-                continue
-            pair_total = first_ps + second_ps
-            if pair_total > opposite_pair_total:
-                opposite_pair = (first, second)
-                opposite_pair_total = pair_total
-
-    if opposite_pair is not None:
-        first, second = opposite_pair
-        first_ps, first_cand, first_is_etf = first
-        second_ps, second_cand, second_is_etf = second
-        print(
-            f"     🔀 Paire prioritaire retenue (1 stock + 1 ETF, directions opposées) : "
-            f"{first_cand['ticker']} {first_cand['direction']} ({first_ps:.1f}) + "
-            f"{second_cand['ticker']} {second_cand['direction']} ({second_ps:.1f}) "
-            f"| score combiné={opposite_pair_total:.1f}",
-            flush=True
-        )
-        return [(first_cand, first_is_etf), (second_cand, second_is_etf)]
-
-    # Si aucune paire opposée n'existe, retenir la meilleure paire mixte,
-    # même si les deux setups vont dans la même direction.
-    same_direction_pair = None
-    same_direction_pair_total = float("-inf")
-    for i, first in enumerate(scored):
-        for second in scored[i + 1:]:
-            first_ps, first_cand, first_is_etf = first
-            second_ps, second_cand, second_is_etf = second
-            if first_is_etf == second_is_etf:
-                continue
-            if first_cand.get("direction") != second_cand.get("direction"):
-                continue
-            pair_total = first_ps + second_ps
-            if pair_total > same_direction_pair_total:
-                same_direction_pair = (first, second)
-                same_direction_pair_total = pair_total
-
-    if same_direction_pair is not None:
-        first, second = same_direction_pair
-        first_ps, first_cand, first_is_etf = first
-        second_ps, second_cand, second_is_etf = second
-        print(
-            f"     🔀 Aucune paire opposée possible — paire stock + ETF retenue "
-            f"(même direction) : {first_cand['ticker']} {first_cand['direction']} "
-            f"({first_ps:.1f}) + {second_cand['ticker']} {second_cand['direction']} "
-            f"({second_ps:.1f}) | score combiné={same_direction_pair_total:.1f}",
-            flush=True
-        )
-        return [(first_cand, first_is_etf), (second_cand, second_is_etf)]
-
-    # Pas de paire stock/ETF possible : un seul candidat, le mieux noté.
-    print(
-        f"     🎯 Aucune paire stock + ETF admissible → single setup : "
-        f"{best['ticker']} {best['direction']} ({best_ps:.1f})",
-        flush=True
-    )
-    return [(best, best_is_etf)]
 
 TELEGRAM_ELIGIBILITY = {
     "enabled": True,
@@ -2942,29 +2633,35 @@ def _filter_telegram_eligible(stocks_results, etfs_results, market_bias):
     return stocks_ok, etfs_ok
 
 
-# v5.0 — exception encadrée : un unique Low/Strong ou Low/Favorable,
-# avec au moins 3 critères verts, uniquement si la sélection normale est vide.
+# Exception encadrée : un seul STOCK Strong/Low avec au moins 3 critères verts
+# sur 5, uniquement si aucun candidat normal (High/Moderate) n'est sélectionné.
+# Aucun ETF Low n'est admis par cette exception.
 TELEGRAM_LOW_EXCEPTION = {
     "enabled": True,
     "shadow_mode": False,  # False = règle opérationnelle et envoi Telegram
-    "verdicts": ("Strong", "Favorable"),
+    "verdicts": ("Strong",),
     "min_green": 3,
+    "stocks_only": True,
 }
 
 
 def _pick_low_exception(stocks, etfs, bias):
-    """Retourne le meilleur candidat Low admissible, sans modifier les filtres amont."""
+    """Retourne au plus un stock Strong/Low (>=3/5), sans relâcher les filtres amont."""
     cfg = TELEGRAM_LOW_EXCEPTION
     if not cfg.get("enabled", False):
         return []
 
     pool = []
-    for candidates, is_etf in ((stocks, False), (etfs, True)):
+    # La règle d'exception vise explicitement les actions, pas les ETF.
+    candidate_groups = ((stocks, False),) if cfg.get("stocks_only", True) else ((stocks, False), (etfs, True))
+    for candidates, is_etf in candidate_groups:
         for candidate in candidates:
+            if candidate.get("direction") != "LONG":
+                continue
             verdict, conviction = _grade(candidate, bias)
             green_count = count_green_criteria(candidate)
             if (conviction == "Low"
-                    and verdict in cfg.get("verdicts", ("Strong", "Favorable"))
+                    and verdict in cfg.get("verdicts", ("Strong",))
                     and green_count >= int(cfg.get("min_green", 3))):
                 priority = calculate_priority_score(candidate, bias, is_etf)
                 pool.append((priority, candidate, is_etf, green_count))
@@ -2977,8 +2674,8 @@ def _pick_low_exception(stocks, etfs, bias):
     pool.sort(key=lambda item: item[0], reverse=True)
     priority, best, is_etf, green_count = pool[0]
     print(
-        f"  🟡 Exception Low admissible : {best['ticker']} {best['direction']} "
-        f"| Verdict={_grade(best, bias)[0]} | Conviction=Low | critères verts={green_count}/5 "
+        f"  🟡 Exception STOCK Strong/Low admissible : {best['ticker']} {best['direction']} "
+        f"| Verdict=Strong | Conviction=Low | critères verts={green_count}/5 "
         f"| priorité={priority:.2f} | candidats admissibles={len(pool)}",
         flush=True
     )
@@ -3094,7 +2791,7 @@ def run_scan(now, session):
         stocks_eligible, etfs_eligible, market_bias
     )
 
-    # v4.9 — Exception Low uniquement si la sélection normale est vide.
+    # Exception STOCK Strong/Low uniquement si la sélection normale est vide.
     # On examine les candidats analysés en amont du filtre Telegram v4.8 :
     # les filtres d'analyse/rejets restent donc pleinement applicables.
     if not selected_items and TELEGRAM_LOW_EXCEPTION.get("enabled", False):
