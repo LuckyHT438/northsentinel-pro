@@ -1,6 +1,6 @@
 # ============================================================
-# NORTHSENTINEL CA ONLY — SCANNER INTRADAY CONTINU (BOUCLE)
-# SHORTS + LONGS — 3 SOURCES DE NEWS
+# NORTHSENTINEL CA ONLY — WEALTHSIMPLE / WEBULL — INTRADAY LONG ONLY
+# Risk-off: actions à force relative + univers dédié de 20 ETF inversés
 # VERSION TP UNIQUE ANCRÉ STRUCTURELLEMENT
 #
 # 2 CRONS EXTERNES :
@@ -136,11 +136,9 @@
 #       et les setups Verdict « Mixed ».
 #   E2. Aucun candidat éligible -> message « No valid setup », dont la ligne de
 #       motifs mentionne désormais le critère Verdict/Conviction.
-#   E3. Filtre de frais désactivé (trading manuel sans commission) : commission
-#       fixe/minimale et marge de sécurité mises à 0.0 dans POSITION_CONFIG.
-#       Pour le réactiver (ex. IBKR), remettre 0.010 / 1.00 / 1.00.
+#   E3. Script épuré pour l’exécution manuelle sur Wealthsimple.
 #   Les filtres d'analyse en amont, les paliers de taille et le format des
-#   messages Telegram ne sont pas modifiés (hors la ligne de motifs ci-dessus).
+#   messages Telegram restent inchangés hors des ajustements explicitement listés.
 # ============================================================
 
 import requests
@@ -175,6 +173,8 @@ CONFIG = {
     "risk_per_trade": 0.02,
     "max_capital_per_position": 0.10,
     "max_spread_pct": 5.0,
+    "max_spread_pct_inverse_etf": 0.40,
+    "risk_off_flatten_time": "15:55",  # clôture manuelle impérative avant 16:00 ET
     "score_min_stocks": 5,
     "score_min_etfs": 4,
     "price_min_stocks": 5.00,
@@ -186,17 +186,6 @@ CONFIG = {
     "position_management": {
         "qty1_pct": 100.0,
         "qty2_pct": 0.0,
-        "ibkr_pricing_model": "fixed",
-        "ibkr_tiered_commission_per_share": 0.008,
-        "ibkr_fixed_commission_per_share": 0.0,
-        "ibkr_min_commission_per_order": 0.0,
-        "ibkr_clearing_per_share": 0.0,
-        "ibkr_clearing_cap_per_order": 0.0,
-        "ibkr_regulatory_per_share": 0.0,
-        "ibkr_regulatory_cap_per_order": 0.0,
-        "fee_safety_buffer_per_order": 0.0,
-        "fee_safe_trailing": True,   # INACTIF : non lu par le code
-        "fee_margin_factor": 1.05
     },
 
     "technical_structure": {
@@ -236,7 +225,7 @@ CONFIG = {
 
     "direction_control": {
         "enable_longs": True,
-        "enable_shorts": True,
+        "enable_shorts": False,
     },
 
     "short_adjustment": {
@@ -318,8 +307,8 @@ CONFIG = {
         "rvol_apply_reject_after_min": 660,
 
         "structural_tp_enabled": True,   # INACTIF : le TP structurel est toujours actif
-        "structural_tp_atr_lower_mult": 0.40,
-        "structural_tp_atr_upper_mult": 1.80,
+        "structural_tp_atr_lower_mult": 0.25,
+        "structural_tp_atr_upper_mult": 1.20,
     },
 
     "scheduling": {
@@ -371,6 +360,12 @@ CONFIG = {
             "TOI.V", "ZDC.V", "QNC.V",
             "BTE.TO", "EQB.TO", "TRI.TO", "GIL.TO"
         ],
+        "inverse_etfs": [
+            "CNDI.TO", "CNDD.TO", "SCND.TO", "CFOD.TO", "NRGD.TO", "GDXD.TO",
+            "SPXI.TO", "SPXD.TO", "SSPX.TO", "QQI.TO", "QQD.TO", "SQQQ.TO",
+            "SRSL.TO", "SOXS.TO", "STLT.TO",
+            "HOD.TO", "HND.TO", "GLDD.TO", "SLVD.TO", "BITI.TO"
+        ],
         "etfs": [
             "XFN.TO", "ZEB.TO", "XEG.TO", "ZEO.TO", "XGD.TO",
             "XMA.TO", "XST.TO", "XRE.TO", "XUT.TO",
@@ -408,25 +403,19 @@ SCAN_INTERVAL = CONFIG["scan_interval_minutes"]
 POSITION_CONFIG = CONFIG["position_management"]
 QTY1_PCT = float(POSITION_CONFIG["qty1_pct"])
 QTY2_PCT = float(POSITION_CONFIG["qty2_pct"])
-IBKR_PRICING_MODEL = POSITION_CONFIG["ibkr_pricing_model"].lower()
-IBKR_TIERED_COMMISSION = float(POSITION_CONFIG["ibkr_tiered_commission_per_share"])
-IBKR_FIXED_COMMISSION = float(POSITION_CONFIG["ibkr_fixed_commission_per_share"])
-IBKR_MIN_COMMISSION = float(POSITION_CONFIG["ibkr_min_commission_per_order"])
-IBKR_CLEARING_PER_SHARE = float(POSITION_CONFIG["ibkr_clearing_per_share"])
-IBKR_CLEARING_CAP = float(POSITION_CONFIG["ibkr_clearing_cap_per_order"])
-IBKR_REGULATORY_PER_SHARE = float(POSITION_CONFIG["ibkr_regulatory_per_share"])
-IBKR_REGULATORY_CAP = float(POSITION_CONFIG["ibkr_regulatory_cap_per_order"])
-IBKR_FEE_BUFFER = float(POSITION_CONFIG["fee_safety_buffer_per_order"])
-IBKR_FEE_MARGIN = float(POSITION_CONFIG.get("fee_margin_factor", 1.05))
-FEE_SAFE_TRAILING = bool(POSITION_CONFIG["fee_safe_trailing"])
 TECH_STRUCTURE_CONFIG = CONFIG["technical_structure"]
 
 if QTY1_PCT <= 0 or QTY2_PCT < 0 or abs((QTY1_PCT + QTY2_PCT) - 100.0) > 1e-9:
     raise ValueError("position_management.qty1_pct + qty2_pct doit être égal à 100%.")
-if IBKR_PRICING_MODEL not in {"tiered", "fixed"}:
-    raise ValueError("ibkr_pricing_model doit être 'tiered' ou 'fixed'.")
 STOCK_TICKERS = CONFIG["tickers"]["stocks"]
 ETF_TICKERS = CONFIG["tickers"]["etfs"]
+INVERSE_ETF_TICKERS = CONFIG["tickers"]["inverse_etfs"]
+INVERSE_ETF_SET = set(INVERSE_ETF_TICKERS)
+INVERSE_ETF_1X_SET = {"CNDI.TO", "SPXI.TO", "QQI.TO", "BITI.TO"}
+RS_CONFIG = {"benchmark": "XIC.TO", "long_window": 20, "short_window": 5,
+             "min_rs20": 1.0, "min_rs5": 0.0, "high_rs20": 2.0}
+_RS_BENCHMARK_CACHE = None
+_RS_CACHE = {}
 SYNTHETIC_L2_CONFIG = CONFIG["synthetic_l2"]
 REGIME_CONFIG = CONFIG["regime"]
 INTRADAY_FILTERS = CONFIG["intraday_filters"]
@@ -635,6 +624,17 @@ def get_early_close_hour(check_date):
     if isinstance(check_date, datetime):
         check_date = check_date.date()
     return _build_early_close_dates(check_date.year).get(check_date)
+
+
+def get_intraday_flat_cutoff(check_date=None):
+    """Heure limite de clôture manuelle: 5 min avant la clôture, au plus tard 15:55 ET."""
+    if check_date is None:
+        check_date = datetime.now(MONTREAL_TZ)
+    early_hour = get_early_close_hour(check_date)
+    cutoff = 15 * 60 + 55
+    if early_hour is not None:
+        cutoff = min(cutoff, early_hour * 60 - 5)
+    return cutoff // 60, cutoff % 60
 
 RSS_CACHE = []
 
@@ -1202,6 +1202,84 @@ def calculate_institutional_interest(info, price, vol_ratio, gap, direction):
     details["total"] = score
     return score, details
 
+def _clean_bias(value):
+    return str(value).replace("⚪ ", "").replace("🟢 ", "").replace("🔴 ", "").strip()
+
+
+def _relative_strength_vs_xic(ticker):
+    """RS20/RS5 en points de pourcentage, clôtures ajustées et dates communes.
+    Exclut toute séance incomplète; auto_adjust=True évite le double ajustement.
+    """
+    global _RS_BENCHMARK_CACHE
+    if ticker in _RS_CACHE:
+        return _RS_CACHE[ticker]
+    try:
+        if _RS_BENCHMARK_CACHE is None:
+            b = yf.Ticker(RS_CONFIG["benchmark"], session=HTTP_SESSION).history(
+                period="3mo", interval="1d", auto_adjust=True)
+            if b is None or b.empty:
+                _RS_BENCHMARK_CACHE = pd.DataFrame()
+            else:
+                _RS_BENCHMARK_CACHE = b[["Close"]].rename(columns={"Close":"benchmark"})
+        bench = _RS_BENCHMARK_CACHE
+        if bench is None or bench.empty:
+            result = {"rs20": None, "rs5": None, "rs_date": None, "rs_valid": False}
+        else:
+            h = yf.Ticker(ticker, session=HTTP_SESSION).history(period="3mo", interval="1d", auto_adjust=True)
+            if h is None or h.empty:
+                result = {"rs20": None, "rs5": None, "rs_date": None, "rs_valid": False}
+            else:
+                stock = h[["Close"]].rename(columns={"Close":"stock"})
+                # Le daily bar de la séance courante est incomplet pendant l'intraday.
+                today_et = datetime.now(MONTREAL_TZ).date()
+                stock = stock[[idx.date() < today_et for idx in stock.index]]
+                bench_complete = bench[[idx.date() < today_et for idx in bench.index]]
+                aligned = stock.join(bench_complete, how="inner").dropna()
+                aligned = aligned[(aligned["stock"] > 0) & (aligned["benchmark"] > 0)]
+                # 21 clôtures communes = rendement sur 20 intervalles; 6 = 5 intervalles.
+                if len(aligned) < 21:
+                    result = {"rs20": None, "rs5": None, "rs_date": str(aligned.index[-1].date()) if len(aligned) else None, "rs_valid": False}
+                else:
+                    r20_stock = (aligned.stock.iloc[-1] / aligned.stock.iloc[-21] - 1) * 100
+                    r20_bench = (aligned.benchmark.iloc[-1] / aligned.benchmark.iloc[-21] - 1) * 100
+                    r5_stock = (aligned.stock.iloc[-1] / aligned.stock.iloc[-6] - 1) * 100
+                    r5_bench = (aligned.benchmark.iloc[-1] / aligned.benchmark.iloc[-6] - 1) * 100
+                    result = {"rs20": round(float(r20_stock-r20_bench), 3),
+                              "rs5": round(float(r5_stock-r5_bench), 3),
+                              "rs_date": str(aligned.index[-1].date()), "rs_valid": True}
+        _RS_CACHE[ticker] = result
+        return result
+    except Exception as exc:
+        print(f"  ⚠️ RS indisponible pour {ticker}: {type(exc).__name__}: {exc}", flush=True)
+        result = {"rs20": None, "rs5": None, "rs_date": None, "rs_valid": False}
+        _RS_CACHE[ticker] = result
+        return result
+
+
+def _green_count_for_conviction(direction, gap, vol_ratio, vwap, entry_price,
+                                inst_interest, poc, synthetic_l2_score,
+                                is_inverse_etf=False, is_inverse_1x=False):
+    if not is_inverse_etf:
+        return count_green_criteria({"direction": direction, "gap": gap, "vol_ratio": vol_ratio,
+            "vwap": vwap, "price": entry_price, "inst_interest": inst_interest,
+            "poc": poc, "synthetic_l2_score": synthetic_l2_score})
+    green = 0
+    gap_threshold = 1.5 if is_inverse_1x else 2.0
+    if direction == "LONG":
+        if gap >= gap_threshold and vol_ratio >= 1.5: green += 1
+        if vwap is not None and vwap > 0 and abs(entry_price-vwap)/vwap <= 0.005: green += 1
+        if inst_interest >= 7: green += 1
+        if poc is not None and entry_price >= poc*0.99: green += 1
+        if synthetic_l2_score >= SYNTHETIC_L2_CONFIG["strong_threshold"]: green += 1
+    else:
+        if gap <= -gap_threshold and vol_ratio >= 1.5: green += 1
+        if vwap is not None and entry_price < vwap*0.998: green += 1
+        if inst_interest >= 7: green += 1
+        if poc is not None and entry_price <= poc*1.01: green += 1
+        if synthetic_l2_score >= SYNTHETIC_L2_CONFIG["strong_threshold"]: green += 1
+    return green
+
+
 def count_green_criteria(data):
     """Compte les 5 critères verts existants, sans appliquer le biais de marché."""
     direction = data["direction"]
@@ -1239,27 +1317,34 @@ def count_green_criteria(data):
     return green_count
 
 
-def calculate_conviction(direction, gap, vol_ratio, vwap, entry_price, inst_interest, market_bias, poc=None, synthetic_l2_score=50):
-    bias = market_bias.replace("⚪ ", "").replace("🟢 ", "").replace("🔴 ", "").strip()
-    green_count = count_green_criteria({
-        "direction": direction, "gap": gap, "vol_ratio": vol_ratio,
-        "vwap": vwap, "price": entry_price, "inst_interest": inst_interest,
-        "poc": poc, "synthetic_l2_score": synthetic_l2_score
-    })
+def calculate_conviction(direction, gap, vol_ratio, vwap, entry_price, inst_interest,
+                          market_bias, poc=None, synthetic_l2_score=50,
+                          is_inverse_etf=False, is_inverse_1x=False,
+                          rs20=None, rs5=None, rs_valid=False):
+    bias = _clean_bias(market_bias)
+    green_count = _green_count_for_conviction(direction, gap, vol_ratio, vwap,
+        entry_price, inst_interest, poc, synthetic_l2_score,
+        is_inverse_etf=is_inverse_etf, is_inverse_1x=is_inverse_1x)
+    if is_inverse_etf and bias == "Risk-off" and direction == "LONG":
+        if green_count >= 4: return "High", "🟢"
+        if green_count >= 3: return "Moderate", "🔵"
+        return "Low", "🟡"
+    if direction == "LONG" and bias == "Risk-off":
+        # En marché baissier, une action doit démontrer une surperformance
+        # mesurée sur les deux horizons; RS manquante = aucune promotion.
+        if not rs_valid or rs20 is None or rs5 is None:
+            return "Low", "🟡"
+        if rs20 >= RS_CONFIG["min_rs20"] and rs5 >= RS_CONFIG["min_rs5"]:
+            if green_count >= 5 and rs20 >= RS_CONFIG["high_rs20"]: return "High", "🟢"
+            if green_count >= 4: return "Moderate", "🔵"
+        return "Low", "🟡"
     if direction == "LONG":
-        if green_count >= 4 and bias in ["Neutral", "Risk-on"]:
-            return "High", "🟢"
-        elif green_count >= 3 and bias in ["Neutral", "Risk-on"]:
-            return "Moderate", "🔵"
-        else:
-            return "Low", "🟡"
+        if green_count >= 4 and bias in ["Neutral", "Risk-on"]: return "High", "🟢"
+        if green_count >= 3 and bias in ["Neutral", "Risk-on"]: return "Moderate", "🔵"
     else:
-        if green_count >= 4 and bias in ["Neutral", "Risk-off"]:
-            return "High", "🟢"
-        elif green_count >= 3 and bias in ["Neutral", "Risk-off"]:
-            return "Moderate", "🔵"
-        else:
-            return "Low", "🟡"
+        if green_count >= 4 and bias in ["Neutral", "Risk-off"]: return "High", "🟢"
+        if green_count >= 3 and bias in ["Neutral", "Risk-off"]: return "Moderate", "🔵"
+    return "Low", "🟡"
 
 def get_verdict(confidence):
     if confidence >= 8.5:
@@ -1290,7 +1375,9 @@ def calculate_priority_score(data, market_bias, is_etf=False):
     conv_label, _ = calculate_conviction(
         data["direction"], data["gap"], data["vol_ratio"],
         data.get("vwap"), data["price"], data["inst_interest"],
-        market_bias, data.get("poc"), l2_score
+        market_bias, data.get("poc"), l2_score,
+        data.get("is_inverse_etf", False), data.get("is_inverse_1x", False),
+        data.get("rs20"), data.get("rs5"), data.get("rs_valid", False)
     )
     conv_map = {"High": 3, "Moderate": 2, "Low": 1}
     c_score = conv_map.get(conv_label, 1)
@@ -1687,41 +1774,8 @@ def _build_tp_candidates(entry, direction, vwap, poc, structure_hist,
 
     return candidates
 
-def estimate_ibkr_order_fees(qty, price):
-    if qty <= 0 or price <= 0:
-        return 0.0
-
-    if IBKR_PRICING_MODEL == "fixed":
-        commission = max(IBKR_MIN_COMMISSION, qty * IBKR_FIXED_COMMISSION)
-        third_party = 0.0
-    else:
-        commission = max(IBKR_MIN_COMMISSION, qty * IBKR_TIERED_COMMISSION)
-        clearing = min(qty * IBKR_CLEARING_PER_SHARE, IBKR_CLEARING_CAP)
-        regulatory = min(qty * IBKR_REGULATORY_PER_SHARE, IBKR_REGULATORY_CAP)
-        third_party = clearing + regulatory
-
-    return round(commission + third_party + IBKR_FEE_BUFFER, 4)
-
-def compute_min_tp_pct_for_fees(entry, qty, direction):
-    if entry <= 0 or qty <= 0:
-        return None
-
-    entry_fees = estimate_ibkr_order_fees(qty, entry)
-    if entry_fees <= 0:
-        return None
-
-    total_fees = entry_fees * 2.0
-    total_fees_with_margin = total_fees * IBKR_FEE_MARGIN
-
-    position_value = qty * entry
-    if position_value <= 0:
-        return None
-
-    min_pct = total_fees_with_margin / position_value * 100.0
-    return round(min_pct, 4)
-
 def compute_structural_tp(entry, sl_price, direction, atr_tp_pct, candidates,
-                          min_rr, qty=None, lower_mult=0.7, upper_mult=1.5,
+                          min_rr, lower_mult=0.25, upper_mult=1.20,
                           max_rr=None, verbose=False):
     if atr_tp_pct is None or atr_tp_pct <= 0 or entry <= 0 or sl_price <= 0:
         return None, None
@@ -1737,13 +1791,7 @@ def compute_structural_tp(entry, sl_price, direction, atr_tp_pct, candidates,
     min_dist_pct_rr = sl_pct * min_rr
     max_dist_pct = 8.0
 
-    fee_min_dist_pct = 0.0
-    if qty is not None and qty > 0:
-        fee_min = compute_min_tp_pct_for_fees(entry, qty, direction)
-        if fee_min is not None:
-            fee_min_dist_pct = fee_min
-
-    effective_min_dist_pct = max(min_dist_pct_rr, fee_min_dist_pct)
+    effective_min_dist_pct = min_dist_pct_rr
 
     max_dist_pct_rr_cap = None
     if max_rr is not None:
@@ -1817,16 +1865,7 @@ def compute_structural_tp(entry, sl_price, direction, atr_tp_pct, candidates,
                     flush=True
                 )
             else:
-                if fee_min_dist_pct > min_dist_pct_rr:
-                    constraint_msg = (
-                        f"frais IBKR ({fee_min_dist_pct:.3f}%) > R/R min "
-                        f"({min_dist_pct_rr:.2f}%) | SL {sl_pct:.2f}%"
-                    )
-                else:
-                    constraint_msg = (
-                        f"R/R ≥ {min_rr:.1f}:1 (SL {sl_pct:.2f}%) "
-                        f"| frais IBKR ≥ {fee_min_dist_pct:.3f}%"
-                    )
+                constraint_msg = f"R/R ≥ {min_rr:.1f}:1 (SL {sl_pct:.2f}%)"
                 extra = ""
                 if max_dist_pct_rr_cap is not None:
                     extra = f" | plafond R/R {max_rr:.1f}:1 ({max_dist_pct_rr_cap:.2f}%)"
@@ -1843,7 +1882,9 @@ def compute_structural_tp(entry, sl_price, direction, atr_tp_pct, candidates,
             f"plancher ATR relâché", flush=True
         )
 
-    valid.sort(key=lambda x: abs(x[2] - atr_tp_pct))
+    # Parmi les objectifs structurels admissibles, privilégier le plus proche
+    # de l'entrée afin de favoriser un TP intraday plus atteignable.
+    valid.sort(key=lambda x: x[2])
     best_price, best_label, best_dist = valid[0]
     return round(best_dist, 2), best_label
 
@@ -1911,6 +1952,9 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
             reject_stats["price_limits"] = reject_stats.get("price_limits", 0) + 1
             return None
         quote_age = _quote_age_minutes(info)
+        rs_data = (_relative_strength_vs_xic(ticker)
+                   if _clean_bias(regime.get("bias", "Neutral")) == "Risk-off"
+                   else {"rs20": None, "rs5": None, "rs_date": None, "rs_valid": False})
         bid = info.get("bid")
         ask = info.get("ask")
         spread_pct = 0.0
@@ -2131,7 +2175,8 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
 
         conv_label_prelim, _ = calculate_conviction(
             direction, gap, vol_signal, vwap, price, inst_score,
-            regime.get("bias", "⚪ Neutral"), poc, l2_score
+            regime.get("bias", "⚪ Neutral"), poc, l2_score,
+            False, False, rs_data.get("rs20"), rs_data.get("rs5"), rs_data.get("rs_valid", False)
         )
         tp_ref_adj, tp_calib_trace = apply_tp_calibration(
             tp_ref_adj,
@@ -2145,14 +2190,6 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
         weak_max_rr = get_weak_setup_max_rr(conv_label_prelim, inst_score)
         if verbose and weak_max_rr is not None:
             print(f"     🔒 R/R plafonné à {weak_max_rr:.1f}:1 (setup faible)", flush=True)
-
-        if direction == "LONG":
-            sl_price_for_qty = round(price * (1 - sl_final / 100), 2)
-        else:
-            sl_price_for_qty = round(price * (1 + sl_final / 100), 2)
-        qty_for_fees = calculate_quantity(
-            price, sl_price_for_qty, CAPITAL, RISK_PER_TRADE, MAX_CAPITAL_PER_POSITION
-        )
 
         min_rr = get_min_rr_for_regime(regime)
         tp_candidates = _build_tp_candidates(
@@ -2169,9 +2206,8 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
             atr_tp_pct=tp_ref_adj,
             candidates=tp_candidates,
             min_rr=min_rr,
-            qty=qty_for_fees,
-            lower_mult=INTRADAY_FILTERS.get("structural_tp_atr_lower_mult", 0.40),
-            upper_mult=INTRADAY_FILTERS.get("structural_tp_atr_upper_mult", 1.80),
+            lower_mult=INTRADAY_FILTERS.get("structural_tp_atr_lower_mult", 0.25),
+            upper_mult=INTRADAY_FILTERS.get("structural_tp_atr_upper_mult", 1.20),
             max_rr=weak_max_rr,
             verbose=verbose,
         )
@@ -2202,16 +2238,6 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
                 reject_stats["atr_cap"] = reject_stats.get("atr_cap", 0) + 1
                 return None
 
-        fee_min_pct = compute_min_tp_pct_for_fees(price, qty_for_fees, direction)
-        if fee_min_pct is not None and tp_final < fee_min_pct:
-            if verbose:
-                print(
-                    f"     ❌ TP ({tp_final:.2f}%) < couverture frais IBKR ({fee_min_pct:.3f}%)",
-                    flush=True
-                )
-            reject_stats["fees"] = reject_stats.get("fees", 0) + 1
-            return None
-
         if direction == "LONG":
             tp_mult = 1 + tp_final / 100
             sl_mult = 1 - sl_final / 100
@@ -2222,16 +2248,17 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
         trail = compute_coherent_trailing(trail_base, trail_adj, sl_final)
 
         if verbose:
-            fee_display = f"{fee_min_pct:.3f}%" if fee_min_pct is not None else "N/A"
             print(
                 f"     🎯 TP structurel : {tp_final:.2f}% [{tp_source_label}] "
-                f"| SL : {sl_final:.2f}% | R/R : {tp_final/sl_final:.2f}:1 "
-                f"| frais min : {fee_display}",
+                f"| SL : {sl_final:.2f}% | R/R : {tp_final/sl_final:.2f}:1",
                 flush=True
             )
 
         return {
             "ticker": ticker, "exchange": exchange, "price": price, "gap": gap,
+            "rs20": rs_data.get("rs20"), "rs5": rs_data.get("rs5"),
+            "rs_date": rs_data.get("rs_date"), "rs_valid": rs_data.get("rs_valid", False),
+            "is_inverse_etf": False, "is_inverse_1x": False,
             "score": score, "vol_ratio": vol_signal, "vol_ratio_raw": vol_ratio, "cap_category": cap_category,
             "confidence": confidence, "spread_pct": spread_pct, "direction": direction,
             "tp_mult": round(tp_mult, 3), "sl_mult": round(sl_mult, 3),
@@ -2242,7 +2269,6 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
             "atr_pct": round(atr_pct, 2) if atr_pct is not None else None,
             "rvol_intraday": round(rvol, 2) if rvol is not None else None,
             "min_rr_regime": min_rr,
-            "fee_min_pct": fee_min_pct,
             "tp_source": tp_source_label,
             "setup_type": (structure or {}).get("setup_type", "N/A"),
             "structure_level": (structure or {}).get("structure_level"),
@@ -2282,13 +2308,16 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
             reject_stats["price_limits"] = reject_stats.get("price_limits", 0) + 1
             return None
         quote_age = _quote_age_minutes(info)
+        is_inverse_etf = ticker in INVERSE_ETF_SET
+        is_inverse_1x = ticker in INVERSE_ETF_1X_SET
         bid = info.get("bid")
         ask = info.get("ask")
         spread_pct = 0.0
         if bid and ask and bid > 0 and ask > 0:
             mid = (bid + ask) / 2
             spread_pct = ((ask - bid) / mid) * 100
-            if spread_pct > MAX_SPREAD_PCT:
+            spread_limit = CONFIG["max_spread_pct_inverse_etf"] if is_inverse_etf else MAX_SPREAD_PCT
+            if spread_pct > spread_limit:
                 reject_stats["spread"] = reject_stats.get("spread", 0) + 1
                 return None
         if hist.empty or len(hist) < 2:
@@ -2306,7 +2335,11 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
         vol_ratio = volume / avg_vol if avg_vol > 0 else 1
         aum = info.get("totalAssets", 0) or info.get("assetsUnderManagement", 0)
 
-        gap_min_long = 0.5 + regime.get("gap_min_long_adj", 0.0)
+        bias_clean = _clean_bias(regime.get("bias", "Neutral"))
+        if is_inverse_etf:
+            gap_min_long = 0.35 if is_inverse_1x else 0.50
+        else:
+            gap_min_long = 0.5 + regime.get("gap_min_long_adj", 0.0)
         gap_max_short = SHORT_ETF_GAP_MIN - regime.get("gap_min_short_adj", 0.0)
 
         score = 0
@@ -2445,7 +2478,8 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
 
         conv_label_prelim, _ = calculate_conviction(
             direction, gap, vol_signal, vwap, price, inst_score,
-            regime.get("bias", "⚪ Neutral"), poc, l2_score
+            regime.get("bias", "⚪ Neutral"), poc, l2_score,
+            is_inverse_etf, is_inverse_1x, None, None, False
         )
         tp_ref_adj, tp_calib_trace = apply_tp_calibration(
             tp_ref_adj,
@@ -2457,14 +2491,6 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
             verbose=False,
         )
         weak_max_rr = get_weak_setup_max_rr(conv_label_prelim, inst_score)
-
-        if direction == "LONG":
-            sl_price_for_qty = round(price * (1 - sl_final / 100), 2)
-        else:
-            sl_price_for_qty = round(price * (1 + sl_final / 100), 2)
-        qty_for_fees = calculate_quantity(
-            price, sl_price_for_qty, CAPITAL, RISK_PER_TRADE, MAX_CAPITAL_PER_POSITION
-        )
 
         min_rr = get_min_rr_for_regime(regime)
         tp_candidates = _build_tp_candidates(
@@ -2481,14 +2507,13 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
             atr_tp_pct=tp_ref_adj,
             candidates=tp_candidates,
             min_rr=min_rr,
-            qty=qty_for_fees,
-            lower_mult=INTRADAY_FILTERS.get("structural_tp_atr_lower_mult", 0.40),
-            upper_mult=INTRADAY_FILTERS.get("structural_tp_atr_upper_mult", 1.80),
+            lower_mult=INTRADAY_FILTERS.get("structural_tp_atr_lower_mult", 0.25),
+            upper_mult=INTRADAY_FILTERS.get("structural_tp_atr_upper_mult", 1.20),
             max_rr=weak_max_rr,
             verbose=False,
         )
         if tp_final is None:
-            print(f"  ❌ ETF {ticker}: aucun TP structurel valide (R/R ou frais IBKR)", flush=True)
+            print(f"  ❌ ETF {ticker}: aucun TP structurel valide (fenêtre ATR / R/R / structure)", flush=True)
             reject_stats["tp"] = reject_stats.get("tp", 0) + 1
             return None
 
@@ -2510,15 +2535,6 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
                 reject_stats["atr_cap"] = reject_stats.get("atr_cap", 0) + 1
                 return None
 
-        fee_min_pct = compute_min_tp_pct_for_fees(price, qty_for_fees, direction)
-        if fee_min_pct is not None and tp_final < fee_min_pct:
-            print(
-                f"  ❌ ETF {ticker}: TP ({tp_final:.2f}%) < couverture frais IBKR ({fee_min_pct:.3f}%)",
-                flush=True
-            )
-            reject_stats["fees"] = reject_stats.get("fees", 0) + 1
-            return None
-
         if direction == "LONG":
             tp_mult = 1 + tp_final / 100
             sl_mult = 1 - sl_final / 100
@@ -2529,6 +2545,8 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
 
         return {
             "ticker": ticker, "exchange": exchange, "price": price, "gap": gap,
+            "is_inverse_etf": is_inverse_etf, "is_inverse_1x": is_inverse_1x,
+            "rs20": None, "rs5": None, "rs_date": None, "rs_valid": False,
             "score": score, "vol_ratio": vol_signal, "vol_ratio_raw": vol_ratio,
             "aum_m": round(aum / 1_000_000, 1) if aum else 0,
             "confidence": confidence, "spread_pct": spread_pct, "direction": direction,
@@ -2538,7 +2556,6 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
             "atr_pct": round(atr_pct, 2) if atr_pct is not None else None,
             "rvol_intraday": round(rvol, 2) if rvol is not None else None,
             "min_rr_regime": min_rr,
-            "fee_min_pct": fee_min_pct,
             "tp_source": tp_source_label,
             "short_ratio": short_ratio, "vwap": vwap, "poc": poc,
             "synthetic_l2_score": l2_score, "synthetic_l2_label": l2_label,
@@ -2600,7 +2617,9 @@ def _grade(data, bias):
     verdict = get_verdict(data["confidence"])[0]
     conv, _ = calculate_conviction(
         data["direction"], data["gap"], data["vol_ratio"], data.get("vwap"), data["price"],
-        data["inst_interest"], bias, data.get("poc"), data.get("synthetic_l2_score", 50)
+        data["inst_interest"], bias, data.get("poc"), data.get("synthetic_l2_score", 50),
+        data.get("is_inverse_etf", False), data.get("is_inverse_1x", False),
+        data.get("rs20"), data.get("rs5"), data.get("rs_valid", False)
     )
     return verdict, conv
 
@@ -2657,6 +2676,8 @@ def build_setup_message(data, is_etf=False, bias="⚪ Neutral", rank="1/1", regi
         bias,
         data.get("poc"),
         data.get("synthetic_l2_score", 50),
+        data.get("is_inverse_etf", False), data.get("is_inverse_1x", False),
+        data.get("rs20"), data.get("rs5"), data.get("rs_valid", False),
     )
 
     # v4.6 — Q1/Q2 : quantité = palier x quantité maximale autorisée
@@ -2670,7 +2691,9 @@ def build_setup_message(data, is_etf=False, bias="⚪ Neutral", rank="1/1", regi
     adx = regime.get("adx")
     adx_display = f"{adx:.1f}" if isinstance(adx, (int, float)) else "N/A"
 
-    heading = "🚀 BEST ETF SETUP" if is_etf else "🚀 BEST STOCK SETUP"
+    is_inverse_etf = bool(data.get("is_inverse_etf", False))
+    heading = ("🛡️ BEST INVERSE ETF SETUP (RISK-OFF)" if is_inverse_etf
+               else "🚀 BEST ETF SETUP" if is_etf else "🚀 BEST STOCK SETUP")
 
     rr_tp = tp_pct / sl_pct if sl_pct > 0 else 0.0
     min_rr = data.get("min_rr_regime", get_min_rr_for_regime(regime))
@@ -2693,6 +2716,11 @@ def build_setup_message(data, is_etf=False, bias="⚪ Neutral", rank="1/1", regi
     msg += f"  🏁 TP: ${format_price(tp)} ({gain_display}){tp_tag}\n"
     msg += f"  🛑 STOP LOSS: ${format_price(sl)} ({loss_display})\n"
     msg += f"  🔄 TRAILING STOP: ${format_price(trail_price)} → {trail_pct:.1f}%\n"
+    if direction == "LONG":
+        risk_1r = abs(entry - sl)
+        trigger_1r = round(entry + risk_1r, 2)
+        msg += f"  🛡️ BREAKEVEN (+1R): ${format_price(trigger_1r)} → déplacer manuellement le SL à ${format_price(entry)}\n"
+    flat_h, flat_m = get_intraday_flat_cutoff()
     msg += f"  📊 R/R → {rr_tp:.1f}:1 | Min. régime: {min_rr:.1f}:1\n"
 
     return msg
@@ -2726,7 +2754,7 @@ def _reset_reject_stats():
     return {
         "price_limits": 0, "spread": 0, "gap": 0, "vol_ratio": 0,
         "rvol": 0, "score": 0, "sl": 0, "tp": 0, "rr_min": 0,
-        "fees": 0, "atr_cap": 0, "direction": 0, "exception": 0, "data_missing": 0,
+        "atr_cap": 0, "direction": 0, "exception": 0, "data_missing": 0,
         "vwap_na": 0, "na_float": 0, "na_beta": 0, "na_short_ratio": 0,
     }
 
@@ -2914,11 +2942,12 @@ def _filter_telegram_eligible(stocks_results, etfs_results, market_bias):
     return stocks_ok, etfs_ok
 
 
-# v4.9 — exception encadrée : un unique Low/Strong avec >=3 critères verts.
+# v5.0 — exception encadrée : un unique Low/Strong ou Low/Favorable,
+# avec au moins 3 critères verts, uniquement si la sélection normale est vide.
 TELEGRAM_LOW_EXCEPTION = {
     "enabled": True,
     "shadow_mode": False,  # False = règle opérationnelle et envoi Telegram
-    "verdict": "Strong",
+    "verdicts": ("Strong", "Favorable"),
     "min_green": 3,
 }
 
@@ -2935,7 +2964,7 @@ def _pick_low_exception(stocks, etfs, bias):
             verdict, conviction = _grade(candidate, bias)
             green_count = count_green_criteria(candidate)
             if (conviction == "Low"
-                    and verdict == cfg.get("verdict", "Strong")
+                    and verdict in cfg.get("verdicts", ("Strong", "Favorable"))
                     and green_count >= int(cfg.get("min_green", 3))):
                 priority = calculate_priority_score(candidate, bias, is_etf)
                 pool.append((priority, candidate, is_etf, green_count))
@@ -2949,7 +2978,7 @@ def _pick_low_exception(stocks, etfs, bias):
     priority, best, is_etf, green_count = pool[0]
     print(
         f"  🟡 Exception Low admissible : {best['ticker']} {best['direction']} "
-        f"| Verdict=Strong | Conviction=Low | critères verts={green_count}/5 "
+        f"| Verdict={_grade(best, bias)[0]} | Conviction=Low | critères verts={green_count}/5 "
         f"| priorité={priority:.2f} | candidats admissibles={len(pool)}",
         flush=True
     )
@@ -3000,6 +3029,9 @@ def run_scan(now, session):
     print(f"📊 Scan à {now.strftime('%H:%M')} (session {session})", flush=True)
     t_scan0 = time.time()
     _reset_data_errors()
+    _RS_CACHE.clear()
+    global _RS_BENCHMARK_CACHE
+    _RS_BENCHMARK_CACHE = None
 
     print("\n🧭 ================================", flush=True)
     print("🧭 DÉTECTION DE RÉGIME DE MARCHÉ", flush=True)
@@ -3012,13 +3044,21 @@ def run_scan(now, session):
 
     stocks_reject = _reset_reject_stats()
     stocks_results = []
-    for ticker in STOCK_TICKERS:
+    # En Risk-off, garder les actions pour leur force relative et remplacer
+    # intégralement l'univers ETF standard par les 20 inversés validés.
+    risk_off = _clean_bias(market_bias) == "Risk-off"
+    active_stocks = STOCK_TICKERS
+    active_etfs = INVERSE_ETF_TICKERS if risk_off else ETF_TICKERS
+    print(f"🧭 Univers ETF actif: {'Inverse ETFs (Risk-off)' if risk_off else 'ETFs standards'} ({len(active_etfs)})", flush=True)
+    for ticker in active_stocks:
         print(f"  - {ticker}:", flush=True)
         data = analyze_stock(ticker, regime=regime, verbose=True, reject_stats=stocks_reject)
         if data:
             stocks_results.append(data)
             l2_display = f"L2:{data.get('synthetic_l2_score', 50):.0f}"
-            print(f"    ✅ Score {data['score']}/7 | {data['direction']} | TP: {data['tp_pct']}% [{data.get('tp_source','')}] | SL: {data['sl_pct']}% | RVOL: {data.get('rvol_intraday')} | {l2_display}", flush=True)
+            rs_log = (f"RS20:{data.get('rs20'):+.2f}pp / RS5:{data.get('rs5'):+.2f}pp ({data.get('rs_date')})"
+                      if data.get("rs_valid") else "RS:n/d")
+            print(f"    ✅ Score {data['score']}/7 | {data['direction']} | TP: {data['tp_pct']}% [{data.get('tp_source','')}] | SL: {data['sl_pct']}% | RVOL: {data.get('rvol_intraday')} | {rs_log} | {l2_display}", flush=True)
         else:
             print("    ❌", flush=True)
     _print_reject_stats(stocks_reject, "STOCKS")
@@ -3026,7 +3066,7 @@ def run_scan(now, session):
 
     etfs_reject = _reset_reject_stats()
     etfs_results = []
-    for ticker in ETF_TICKERS:
+    for ticker in active_etfs:
         print(f"  - {ticker}...", end=" ", flush=True)
         data = analyze_etf(ticker, regime=regime, reject_stats=etfs_reject)
         if data:
@@ -3058,7 +3098,8 @@ def run_scan(now, session):
     # On examine les candidats analysés en amont du filtre Telegram v4.8 :
     # les filtres d'analyse/rejets restent donc pleinement applicables.
     if not selected_items and TELEGRAM_LOW_EXCEPTION.get("enabled", False):
-        low_pick = _pick_low_exception(stocks_results, etfs_results, market_bias)
+        low_stocks = [x for x in stocks_results if not (risk_off and (not x.get("rs_valid") or x.get("rs20") is None or x.get("rs5") is None))]
+        low_pick = _pick_low_exception(low_stocks, etfs_results, market_bias)
         if low_pick:
             if TELEGRAM_LOW_EXCEPTION.get("shadow_mode", False):
                 candidate = low_pick[0][0]
@@ -3100,8 +3141,8 @@ def run_scan(now, session):
     now_scan = datetime.now(MONTREAL_TZ)
     header = (
         "🤖 <b>NorthSentinel CA Only</b>™\n"
-        "<i>Canadian intraday trading signals. Long & Short. Manual execution.</i>\n"
-        f"📅 {now_scan.strftime('%Y-%m-%d %H:%M')} (Montreal) | Scanned: {len(STOCK_TICKERS)} Stocks, {len(ETF_TICKERS)} ETFs\n"
+        "<i>Canadian intraday trading signals. Stocks & Inverse ETFs. Long only. Manual execution.</i>\n"
+        f"📅 {now_scan.strftime('%Y-%m-%d %H:%M')} (Montreal) | Scanned: {len(active_stocks)} Stocks, {len(active_etfs)} {'Inverse ETFs' if risk_off else 'ETFs'}\n"
         f"Capital: ${CAPITAL:,.0f} (Paper Trading Account)\n"
         "═══════════════════════\n\n"
     )
@@ -3127,8 +3168,11 @@ def run_scan(now, session):
         msg += "ℹ️ <b>No valid setup for this scan.</b>\n"
         msg += f"  🧭 Regime: {regime_name} | Vol: {volatility} | ADX: {adx_display}\n"
         msg += f"  Market Bias: {market_bias}\n"
-        msg += f"  Tickers evaluated: {len(STOCK_TICKERS)} stocks, {len(ETF_TICKERS)} ETFs\n"
-        msg += "  All candidates rejected by at least 1 of these filters (gap, RVOL, structure SL, structural TP, minimum R/R, IBKR fee coverage, or Verdict/Conviction rule).\n"
+        msg += f"  Tickers evaluated: {len(active_stocks)} stocks, {len(active_etfs)} {'inverse ETFs' if risk_off else 'ETFs'}\n"
+        if risk_off:
+            msg += "  No candidates met the required technical, relative-strength, and Verdict/Conviction criteria.\n"
+        else:
+            msg += "  No candidates met the required technical and Verdict/Conviction criteria.\n"
 
     msg += "\n━━━━━━━━━━━━━━━━━\n\n"
     msg += "<i>Informational automated signal. Not financial or trading advice.</i>"
@@ -3182,7 +3226,7 @@ def main():
         if IS_MANUAL_RUN:
             msg = (
                 "🤖 <b>NorthSentinel CA Only</b>™\n"
-                "<i>Canadian intraday trading signals. Long & Short. Manual execution.</i>\n"
+                "<i>Canadian intraday trading signals. Stocks & Inverse ETFs. Long only. Manual execution.</i>\n"
                 f"<i>📅 {now.strftime('%Y-%m-%d %H:%M')} (Montreal)</i>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 "⏰ Manual run triggered outside trading hours.\n"
@@ -3201,6 +3245,11 @@ def main():
     while True:
         now = datetime.now(MONTREAL_TZ)
         cur = now.hour * 60 + now.minute
+        flat_h, flat_m = get_intraday_flat_cutoff(now)
+        flat_cutoff = flat_h * 60 + flat_m
+        if cur >= flat_cutoff:
+            print(f"⏹️ Cutoff intraday atteint ({flat_h:02d}:{flat_m:02d} ET): aucun nouveau scan; toute position doit déjà être clôturée.", flush=True)
+            break
 
         for sl in slots:
             if sl not in done and cur > sl + grace:
