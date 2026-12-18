@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -115,7 +116,26 @@ class QuestradeClient:
         if response.status_code == 401 and retry_auth:
             self._refresh()
             return self.request(path, params=params, retry_auth=False)
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except requests.HTTPError as exc:
+            # Include actionable HTTP diagnostics, but never expose OAuth credentials.
+            detail = (response.text or "").strip().replace("\n", " ")
+            detail = re.sub(
+                r'(?i)("?(?:access_token|refresh_token|token|authorization)"?\s*[:=]\s*")[^"]+("?)',
+                r'\1[REDACTED]\2', detail
+            )
+            detail = re.sub(r"(?i)Bearer\s+[^\s\"']+", "Bearer [REDACTED]", detail)
+            if len(detail) > 500:
+                detail = detail[:500] + "…"
+            endpoint = urlparse(response.url).path
+            query = urlparse(response.url).query
+            message = (
+                f"Questrade HTTP {response.status_code} sur {endpoint}"
+                + (f"?{query}" if query else "")
+                + (f" — {detail}" if detail else "")
+            )
+            raise RuntimeError(message) from exc
         return response.json()
 
     def symbols(self, tickers):
@@ -136,7 +156,11 @@ class QuestradeClient:
             try:
                 payload = self.request("symbols/search", params={"prefix": prefix})
                 rows = payload.get("symbols", payload.get("symbol", [])) or []
-            except Exception:
+            except Exception as exc:
+                print(
+                    f"   ⚠️ Questrade recherche symbole {ticker} échouée: {exc}",
+                    flush=True,
+                )
                 continue
             suffix = ticker.rsplit(".", 1)[-1] if "." in ticker else ""
             exchange_pref = {"TO": "TSX", "V": "TSXV", "NE": "NEO", "CN": "CSE"}.get(suffix)
@@ -244,7 +268,7 @@ def prefetch_quotes(tickers):
         _QUOTES.update(fresh)
         print(f"📡 Questrade: {len(fresh)}/{len(ca)} cotations CA Level 1 utilisables (non différées).", flush=True)
     except Exception as exc:
-        print(f"⚠️ Questrade indisponible ({type(exc).__name__}); repli sur les sources de cotation existantes.", flush=True)
+        print(f"⚠️ Questrade indisponible; repli sur les sources de cotation existantes. Détail: {exc}", flush=True)
     return _QUOTES
 
 
