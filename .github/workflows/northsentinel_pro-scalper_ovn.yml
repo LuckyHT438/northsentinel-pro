@@ -3,15 +3,25 @@ name: 🤖 NorthSentinel Pro
 on:
   workflow_dispatch:
 
+concurrency:
+  group: northsentinel-scan
+  cancel-in-progress: false
+
 jobs:
   run-pro-scalper:
     runs-on: ubuntu-latest
     permissions:
-      contents: write   # ← AJOUT : Permet de pousser pro_signals_today.json vers le dépôt de données
+      contents: write
 
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
+
+      - name: Refresh checkout to latest shared token state
+        run: |
+          git fetch origin "$GITHUB_REF_NAME"
+          git checkout "$GITHUB_REF_NAME"
+          git pull --ff-only origin "$GITHUB_REF_NAME"
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -19,12 +29,28 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install -r requirements.txt cryptography
+
+      - name: Bootstrap Questrade and persist rotated token
+        env:
+          QUESTRADE_REFRESH_TOKEN: ${{ secrets.QUESTRADE_REFRESH_TOKEN }}
+          QUESTRADE_TOKEN_ENCRYPTION_KEY: ${{ secrets.QUESTRADE_TOKEN_ENCRYPTION_KEY }}
+        run: |
+          python questrade_quotes.py --bootstrap
+          if [ -f .questrade/token_state.enc ] && [ -n "$(git status --porcelain -- .questrade/token_state.enc)" ]; then
+            git config user.name "NorthSentinel Bot"
+            git config user.email "bot@northsentinel.com"
+            git add .questrade/token_state.enc
+            git commit -m "Persist encrypted Questrade token state"
+            git push origin "$GITHUB_REF_NAME"
+          fi
 
       - name: Run Pro Scalper
         env:
           TELEGRAM_PRO_TOKEN: ${{ secrets.TELEGRAM_PRO_TOKEN }}
           TELEGRAM_PRO_CHAT_ID: ${{ secrets.TELEGRAM_PRO_CHAT_ID }}
-          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}          # ← AJOUT : Pour pousser les signaux vers northsentinel-data
-          PUBLIC_CHANNEL_ID: ${{ secrets.PUBLIC_CHANNEL_ID }}      # ← AJOUT : Pour envoyer le recap au canal public
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+          PUBLIC_CHANNEL_ID: ${{ secrets.PUBLIC_CHANNEL_ID }}
+          QUESTRADE_REFRESH_TOKEN: ${{ secrets.QUESTRADE_REFRESH_TOKEN }}
+          QUESTRADE_TOKEN_ENCRYPTION_KEY: ${{ secrets.QUESTRADE_TOKEN_ENCRYPTION_KEY }}
         run: python north-sentinel_pro.py
