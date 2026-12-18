@@ -17,7 +17,6 @@ import shutil
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from questrade_quotes import prefetch_quotes, apply_questrade_quote
 
 # === MODULES PRO ===
 from pro_volume_profile import get_volume_profile
@@ -36,6 +35,15 @@ DATA_REPO_URL = "https://x-access-token:{}@github.com/LuckyHT438/northsentinel-d
 
 # === SEUIL DE SPREAD MAXIMUM (5%) ===
 MAX_SPREAD_PCT = 5.0
+
+# ETFs inversés US (NYSE Arca / Nasdaq, USD) : en dur, toujours scannés dans la
+# phase ETF (scans normaux + Overnight US), dédupliqués avec la liste dynamique,
+# et ajoutés EN PLUS de la limite de 15 ETFs US dynamiques. Achat LONG de l'ETF.
+INVERSE_US_ETFS = [
+    "PSQ", "QID", "SH", "SDS", "SDOW", "TZA",
+    "SOXS", "FAZ", "ERY", "LABD", "DRV",
+    "SCO", "DUST", "TBT",
+]
 
 # === TRACKER DE RAISON DE REJET (pour logs complets) ===
 _last_reject_reason = [""]
@@ -1005,13 +1013,17 @@ def get_dynamic_etfs():
     us_etfs = [t for t in tickers if get_market_region(t) == 'US']
     ca_etfs_final = [t for t in tickers if get_market_region(t) == 'CA']
     
+    # Retirer les ETFs inversés en dur de la liste dynamique (déduplication) :
+    # ils sont réinjectés ci-dessous, sans évincer les ETFs normaux
+    us_etfs = [t for t in us_etfs if t not in INVERSE_US_ETFS]
+    
     # Limiter à 15 US et 15 CA (garantir au moins 15 CA)
     us_etfs = us_etfs[:15]
     ca_etfs_final = ca_etfs_final[:15]
     
-    # Fusionner et mélanger
-    result = us_etfs + ca_etfs_final
-    print(f"📊 Dynamic ETFs: {len(result)} tickers (US: {len(us_etfs)}, CA: {len(ca_etfs_final)})")
+    # Fusionner : 15 US dynamiques + ETFs inversés US en dur + CA
+    result = us_etfs + INVERSE_US_ETFS + ca_etfs_final
+    print(f"📊 Dynamic ETFs: {len(result)} tickers (US: {len(us_etfs)}, Inverse US: {len(INVERSE_US_ETFS)}, CA: {len(ca_etfs_final)})")
     return result
 
 def clean_ticker(t):
@@ -1083,7 +1095,7 @@ def get_stock_data(ticker, rate_limited_flag, global_bias=None):
 
     try:
         stock = yf.Ticker(ticker, session=HTTP_SESSION)
-        info = apply_questrade_quote(ticker, stock.info or {}) if market_region == 'CA' else (stock.info or {})
+        info = stock.info or {}
         time.sleep(random.uniform(0.3, 0.5))
         if not info or (info.get('regularMarketPrice') is None and info.get('currentPrice') is None):
             if info.get('message') and 'rate' in str(info.get('message', '')).lower():
@@ -1215,7 +1227,7 @@ def analyze_fnb(ticker, global_bias=None):
 
     try:
         stock = yf.Ticker(ticker, session=HTTP_SESSION)
-        info = apply_questrade_quote(ticker, stock.info or {}) if market_region == 'CA' else (stock.info or {})
+        info = stock.info or {}
         hist = stock.history(period="1mo")
         time.sleep(random.uniform(0.3, 0.5))
         if hist.empty or len(hist) < 2:
@@ -1507,13 +1519,14 @@ def main():
             print(f"🏖️ Both markets closed tomorrow - No Overnight Check")
             return
         
-        exclude_ca = (market_status == 'ca_closed') or (tomorrow_status == 'ca_closed')
+        # Scan Overnight de 15h50 : US seulement (tickers CA non négociables après 16h00)
+        exclude_ca = True
         exclude_us = (market_status == 'us_closed') or (tomorrow_status == 'us_closed')
         
-        if exclude_ca:
-            print(f"🇨🇦 CA market closed tomorrow — scanning US only")
-        elif exclude_us:
-            print(f"🇺🇸 US market closed tomorrow — scanning CA only")
+        if exclude_us:
+            print(f"🇺🇸 US market closed today or tomorrow — nothing to scan for Overnight (CA tickers not tradable after 4:00 PM), exiting")
+            return
+        print(f"🇺🇸 Overnight scan — US only (CA tickers not tradable after 4:00 PM)")
         
         print("=" * 50)
         print(f"🤖 NorthSentinel Pro™ — Overnight Check - {now_mtl.strftime('%Y-%m-%d %H:%M:%S')} (Montreal)")
@@ -1525,7 +1538,6 @@ def main():
         GAP_MIN = get_gap_min(global_bias)
         
         tickers_actions = get_all_tickers(exclude_ca=exclude_ca, exclude_us=exclude_us)
-        prefetch_quotes(tickers_actions)
         print(f"\n🔍 Phase 1: Analyzing {len(tickers_actions)} stocks for Overnight...\n")
         
         rate_limited_flag = [False]
@@ -1553,7 +1565,6 @@ def main():
                 rate_limited_flag[0] = False
         
         tickers_fnb = get_fnb_list(exclude_ca=exclude_ca, exclude_us=exclude_us)
-        prefetch_quotes(tickers_fnb)
         print(f"\n🔍 Phase 2: Analyzing {len(tickers_fnb)} ETFs for Overnight...\n")
         
         buys_fnb = []
@@ -1578,18 +1589,11 @@ def main():
         elapsed = time.time() - START_TIME
         
         # === TELEGRAM MESSAGE - PRO OVERNIGHT (EN-TÊTE HARMONISÉ) ===
-        scope_label = "US/CA"
-        if exclude_ca:
-            scope_label = "US Only"
-        elif exclude_us:
-            scope_label = "CA Only"
+        scope_label = "US Only"
         
         message = f"🤖 <b>NorthSentinel Pro</b>™\n"
         message += f"<i>{scope_label} advanced intraday & overnight hold trading signals. Manual execution. Post-market recap.</i>\n"
-        if exclude_ca:
-            message += f"🇨🇦 CA market closed — US setups only\n"
-        elif exclude_us:
-            message += f"🇺🇸 US market closed — CA setups only\n"
+        message += f"🇨🇦 CA tickers not tradable after 4:00 PM — US setups only\n"
         message += f"📅 {now_mtl.strftime('%Y-%m-%d %H:%M')} (Montreal)\n"
         message += f"💰 Capital: {format_capital(CAPITAL)} | Min Gap: {GAP_MIN}%\n"
         if market_status == 'early_close':
@@ -1807,7 +1811,6 @@ def main():
     print("=" * 50)
     
     tickers_actions = get_all_tickers(exclude_ca=exclude_ca_normal, exclude_us=exclude_us_normal)
-    prefetch_quotes(tickers_actions)
     print(f"\n🔍 Phase 1: Analyzing {len(tickers_actions)} stocks...\n")
     
     rate_limited_flag = [False]
@@ -1836,7 +1839,6 @@ def main():
             rate_limited_flag[0] = False
     
     tickers_fnb = get_fnb_list(exclude_ca=exclude_ca_normal, exclude_us=exclude_us_normal)
-    prefetch_quotes(tickers_fnb)
     print(f"\n🔍 Phase 2: Analyzing {len(tickers_fnb)} ETFs...\n")
     
     buys_fnb = []
