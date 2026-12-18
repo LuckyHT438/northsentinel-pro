@@ -147,7 +147,6 @@ import pytz
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from questrade_quotes import prefetch_quotes, apply_questrade_quote, get_quote
 
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 logging.getLogger("urllib3").setLevel(logging.CRITICAL)
@@ -1872,7 +1871,7 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
         regime = _default_regime()
     try:
         stock = yf.Ticker(ticker, session=HTTP_SESSION)
-        info = apply_questrade_quote(ticker, stock.info)
+        info = stock.info
         time.sleep(random.uniform(0.3, 0.6))
         price = info.get("regularMarketPrice") or info.get("currentPrice")
         if not price:
@@ -2224,7 +2223,7 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
         regime = _default_regime()
     try:
         stock = yf.Ticker(ticker, session=HTTP_SESSION)
-        info = apply_questrade_quote(ticker, stock.info)
+        info = stock.info
         hist = stock.history(period="1mo")
         time.sleep(random.uniform(0.3, 0.6))
         price = info.get("regularMarketPrice") or info.get("currentPrice")
@@ -2807,11 +2806,8 @@ def requote_selected(selected_items):
         return
     for data, _is_etf in selected_items:
         try:
-            q = get_quote(data["ticker"], refresh=True)
-            p = q.get("_questrade_price") if q else None
-            if not p:
-                info = yf.Ticker(data["ticker"], session=HTTP_SESSION).info
-                p = info.get("regularMarketPrice") or info.get("currentPrice")
+            info = yf.Ticker(data["ticker"], session=HTTP_SESSION).info
+            p = info.get("regularMarketPrice") or info.get("currentPrice")
             if p and data.get("price", 0) > 0:
                 data["price_now"] = float(p)
                 data["drift_pct"] = (float(p) - data["price"]) / data["price"] * 100.0
@@ -2869,7 +2865,6 @@ def run_scan(now, session):
     active_stocks = STOCK_TICKERS
     active_etfs = INVERSE_ETF_TICKERS if risk_off else ETF_TICKERS
     print(f"🧭 Univers ETF actif: {'Inverse ETFs (Risk-off)' if risk_off else 'ETFs standards'} ({len(active_etfs)})", flush=True)
-    prefetch_quotes(active_stocks + active_etfs)
     for ticker in active_stocks:
         print(f"  - {ticker}:", flush=True)
         data = analyze_stock(ticker, regime=regime, verbose=True, reject_stats=stocks_reject)
