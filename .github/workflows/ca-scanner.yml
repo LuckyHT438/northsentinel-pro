@@ -11,18 +11,10 @@ jobs:
   scan-ca:
     runs-on: ubuntu-latest
     timeout-minutes: 180
-    permissions:
-      contents: write
 
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
-
-      - name: Refresh checkout to latest shared token state
-        run: |
-          git fetch origin "$GITHUB_REF_NAME"
-          git checkout "$GITHUB_REF_NAME"
-          git pull --ff-only origin "$GITHUB_REF_NAME"
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -32,21 +24,7 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install requests yfinance beautifulsoup4 lxml pytz urllib3 pandas cryptography
-
-      - name: Bootstrap Questrade and persist rotated token
-        env:
-          QUESTRADE_REFRESH_TOKEN: ${{ secrets.QUESTRADE_REFRESH_TOKEN }}
-          QUESTRADE_TOKEN_ENCRYPTION_KEY: ${{ secrets.QUESTRADE_TOKEN_ENCRYPTION_KEY }}
-        run: |
-          python questrade_quotes.py --bootstrap
-          if [ -f .questrade/token_state.enc ] && [ -n "$(git status --porcelain -- .questrade/token_state.enc)" ]; then
-            git config user.name "NorthSentinel Bot"
-            git config user.email "bot@northsentinel.com"
-            git add .questrade/token_state.enc
-            git commit -m "Persist encrypted Questrade token state"
-            git push origin "$GITHUB_REF_NAME"
-          fi
+          pip install requests yfinance beautifulsoup4 lxml pytz urllib3 pandas
 
       - name: Run CA Scanner
         env:
@@ -55,6 +33,4 @@ jobs:
           POLYGON_API_KEY: ${{ secrets.POLYGON_API_KEY }}
           ALPHAVANTAGE_API_KEY: ${{ secrets.ALPHAVANTAGE_API_KEY }}
           PYTHONUNBUFFERED: "1"
-          QUESTRADE_REFRESH_TOKEN: ${{ secrets.QUESTRADE_REFRESH_TOKEN }}
-          QUESTRADE_TOKEN_ENCRYPTION_KEY: ${{ secrets.QUESTRADE_TOKEN_ENCRYPTION_KEY }}
         run: python -u scanner_ca.py
