@@ -341,7 +341,7 @@ CONFIG = {
         "inverse_etfs": [
             "CNDI.TO", "CNDD.TO", "SCND.TO", "CFOD.TO", "NRGD.TO", "GDXD.TO",
             "SPXI.TO", "SPXD.TO", "SSPX.TO", "QQI.TO", "QQD.TO", "SQQQ.TO",
-            "SRSL.TO", "SOXS.TO", "STLT.TO",
+            "SRSL.TO", "SOXS.NE", "STLT.NE",
             "HOD.TO", "HND.TO", "GLDD.TO", "SLVD.TO", "BITI.TO"
         ],
         "etfs": [
