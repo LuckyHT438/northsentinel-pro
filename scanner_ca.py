@@ -1525,6 +1525,85 @@ def get_min_rr_for_regime(regime):
     table = REGIME_CONFIG.get("min_rr_by_regime", {})
     return table.get(regime_name, REGIME_CONFIG.get("min_rr_default", 2.0))
 
+
+def get_effective_min_rr(regime, slot_min=None):
+    """R/R du régime, sauf au créneau explicite de 15:00 (1,2:1)."""
+    if slot_min == 15 * 60:
+        return 1.2
+    return float(get_min_rr_for_regime(regime))
+
+
+def calculate_horizon_cap_pct(atr_daily_pct, session, analysis_now=None):
+    """Plafond de mouvement restant selon l'ATR daily et le temps réellement disponible.
+
+    Retourne (plafond_pct, horizon_effectif_min). None comme plafond signifie
+    ATR absent/invalide; l'appelant conserve alors le TP legacy.
+    """
+    if analysis_now is None:
+        analysis_now = datetime.now(MONTREAL_TZ)
+    if analysis_now.tzinfo is None:
+        analysis_now = MONTREAL_TZ.localize(analysis_now)
+    cutoff_min = (13 * 60 + 55) if session == "morning" else (15 * 60 + 55)
+    now_min = analysis_now.hour * 60 + analysis_now.minute + analysis_now.second / 60.0
+    horizon_min = cutoff_min - now_min - 1.0  # latence manuelle
+    if horizon_min <= 0:
+        return 0.0, horizon_min
+    try:
+        atr = float(atr_daily_pct)
+    except (TypeError, ValueError):
+        return None, horizon_min
+    if not (atr > 0 and atr < float("inf")):
+        return None, horizon_min
+    return atr * 0.7 * (horizon_min / 390.0) ** 0.5, horizon_min
+
+
+TP_TICK_SIZE_CAD = 0.01  # Tous les tickers de cet univers sont cotés au-dessus de 0,50 CAD.
+
+
+def _tp_buffer_pct(entry, spread_pct):
+    # Deux ticks canadiens, convertis en pourcentage du prix d'entrée.
+    two_ticks_pct = (2.0 * TP_TICK_SIZE_CAD / float(entry)) * 100.0 if entry > 0 else 0.0
+    return max(float(spread_pct or 0.0), two_ticks_pct), two_ticks_pct
+
+
+def _tp_obstacle_diagnostic(entry, candidates, spread_pct, min_rr):
+    """Mesures du premier obstacle pour les diagnostics JSON de rejet TP."""
+    buffer_pct, two_ticks_pct = _tp_buffer_pct(entry, spread_pct)
+    structural = candidates.get("structural", []) if isinstance(candidates, dict) else []
+    above = [(float(level), label) for level, label in structural
+             if level is not None and float(level) > entry]
+    if not above:
+        return {"obstacle_level": None, "obstacle_source": None,
+                "obstacle_distance_pct": None, "obstacle_tp_net_pct": None,
+                "buffer_pct": buffer_pct, "two_ticks_pct": two_ticks_pct,
+                "sl_max_obstacle_pct": None}
+    level, label = min(above, key=lambda item: item[0])
+    raw_dist = (level - entry) / entry * 100.0
+    net_dist = raw_dist - buffer_pct
+    return {"obstacle_level": level, "obstacle_source": label,
+            "obstacle_distance_pct": raw_dist, "obstacle_tp_net_pct": net_dist,
+            "buffer_pct": buffer_pct, "two_ticks_pct": two_ticks_pct,
+            "sl_max_obstacle_pct": (net_dist / min_rr if min_rr > 0 else None)}
+
+
+def _tp_rejection_reason(entry, sl_pct, min_rr, horizon_cap_pct, max_rr,
+                         candidates, spread_pct):
+    """Classe un rejet TP selon les causes demandées, sans modifier les niveaux."""
+    floor_pct = sl_pct * min_rr
+    upper_pct = min(float(horizon_cap_pct), 8.0) if horizon_cap_pct is not None else None
+    if max_rr is not None:
+        upper_pct = min(upper_pct, sl_pct * max_rr) if upper_pct is not None else None
+    metrics = _tp_obstacle_diagnostic(entry, candidates, spread_pct, min_rr)
+    if metrics.get("obstacle_level") is not None and upper_pct is not None:
+        net = metrics["obstacle_tp_net_pct"]
+        if net < floor_pct - 1e-9:
+            return ("Premier obstacle trop proche: distance TP nette inférieure au plancher R/R", metrics)
+        if net > upper_pct + 1e-9:
+            return ("Premier obstacle trop loin: distance TP nette supérieure au plafond admissible", metrics)
+    if upper_pct is not None and not (floor_pct <= upper_pct + 1e-9):
+        return ("Aucun TP réaliste: fenêtre d'acceptation vide", metrics)
+    return ("Aucun TP réaliste dans la fenêtre d'acceptation", metrics)
+
 def adjust_risk_with_factors(base_tp_pct, spread_pct, vol_ratio, cap_category, gap, held_pct):
     tp_pct = base_tp_pct
     trail_adj = 0.0
@@ -1679,45 +1758,40 @@ def validate_sl_bounds_only(structural_sl):
 
 def _build_tp_candidates(entry, direction, vwap, poc, structure_hist,
                          structure, daily_ctx):
-    candidates = []
+    """Construit les obstacles structurels LONG et les aimants séparément.
 
-    if vwap and vwap > 0:
-        candidates.append((float(vwap), "VWAP"))
-    if poc and poc > 0:
-        candidates.append((float(poc), "POC"))
-
-    if daily_ctx:
-        if daily_ctx.get("prior_high"):
-            candidates.append((float(daily_ctx["prior_high"]), "PriorHigh"))
-        if daily_ctx.get("prior_low"):
-            candidates.append((float(daily_ctx["prior_low"]), "PriorLow"))
-
+    Les niveaux bas (PriorLow, ORB-Low, SwingLow) ne sont jamais des TP.
+    """
+    structural = []
+    magnets = []
+    if daily_ctx and daily_ctx.get("prior_high"):
+        structural.append((float(daily_ctx["prior_high"]), "PriorHigh"))
     if structure_hist is not None and len(structure_hist) >= 6:
         try:
             orb = structure_hist.head(6)
-            candidates.append((float(orb["High"].max()), "ORB-High"))
-            candidates.append((float(orb["Low"].min()), "ORB-Low"))
+            structural.append((float(orb["High"].max()), "ORB-High"))
         except Exception:
             pass
-
     if structure:
-        for key, label in (("recent_high", "SwingHigh"),
-                           ("recent_low", "SwingLow"),
-                           ("structure_level", "Structure")):
-            v = structure.get(key)
-            if v:
-                candidates.append((float(v), label))
+        for key, label in (("recent_high", "SwingHigh"), ("structure_level", "Structure")):
+            value = structure.get(key)
+            if value:
+                structural.append((float(value), label))
 
+    if vwap and vwap > 0:
+        magnets.append((float(vwap), "VWAP"))
+    if poc and poc > 0:
+        magnets.append((float(poc), "POC"))
     for delta in (0.10, 0.25, 0.50, 1.00, 5.00, 10.00):
-        c = round(entry / delta) * delta
-        if c <= entry:
-            c += delta
-        if c > 0:
-            candidates.append((float(c), f"Round{delta}"))
+        level = round(entry / delta) * delta
+        if level <= entry:
+            level += delta
+        if level > 0:
+            magnets.append((float(level), f"Round{delta:.2f}"))
 
-    return candidates
+    return {"structural": structural, "magnets": magnets}
 
-def compute_structural_tp(entry, sl_price, direction, atr_tp_pct, candidates,
+def _compute_structural_tp_legacy(entry, sl_price, direction, atr_tp_pct, candidates,
                           min_rr, lower_mult=0.25, upper_mult=1.20,
                           max_rr=None, verbose=False):
     if atr_tp_pct is None or atr_tp_pct <= 0 or entry <= 0 or sl_price <= 0:
@@ -1821,6 +1895,120 @@ def compute_structural_tp(entry, sl_price, direction, atr_tp_pct, candidates,
     best_price, best_label, best_dist = valid[0]
     return round(best_dist, 2), best_label
 
+def compute_structural_tp(entry, sl_price, direction, atr_tp_pct, candidates,
+                          min_rr, lower_mult=0.25, upper_mult=1.20,
+                          max_rr=None, verbose=False, horizon_cap_pct=None,
+                          spread_pct=0.0):
+    """TP LONG unique: premier obstacle, aimant, puis HorizonCap.
+
+    Si l'ATR daily est indisponible (horizon_cap_pct=None), conserve le calcul
+    TP antérieur comme fallback, avec uniquement les niveaux LONG autorisés.
+    """
+    if entry <= 0 or sl_price <= 0 or direction != "LONG":
+        return None, None
+    sl_pct = abs(entry - sl_price) / entry * 100.0
+    if sl_pct <= 0:
+        return None, None
+
+    # Fallback explicitement conservé si l'ATR daily ne permet pas le cap.
+    if horizon_cap_pct is None:
+        legacy_candidates = []
+        if isinstance(candidates, dict):
+            legacy_candidates = list(candidates.get("structural", [])) + list(candidates.get("magnets", []))
+        else:
+            legacy_candidates = list(candidates or [])
+        return _compute_structural_tp_legacy(
+            entry, sl_price, direction, atr_tp_pct, legacy_candidates,
+            min_rr, lower_mult=lower_mult, upper_mult=upper_mult,
+            max_rr=max_rr, verbose=verbose
+        )
+
+    if horizon_cap_pct <= 0:
+        return None, None
+
+    floor_pct = sl_pct * float(min_rr)
+    upper_pct = min(float(horizon_cap_pct), 8.0)
+    if max_rr is not None:
+        upper_pct = min(upper_pct, sl_pct * float(max_rr))
+    buffer_pct, two_ticks_pct = _tp_buffer_pct(entry, spread_pct)
+
+    if isinstance(candidates, dict):
+        structural = candidates.get("structural", [])
+        magnets = candidates.get("magnets", [])
+    else:
+        # Compatibility for callers passing the former flat list.
+        structural = [(p, label) for p, label in (candidates or [])
+                      if label in ("PriorHigh", "ORB-High", "SwingHigh", "Structure")]
+        magnets = [(p, label) for p, label in (candidates or [])
+                   if label in ("VWAP", "POC") or str(label).startswith("Round")]
+
+    obstacles = []
+    for level, label in structural:
+        if level is not None and float(level) > entry:
+            raw_dist = (float(level) - entry) / entry * 100.0
+            tp_dist = raw_dist - buffer_pct
+            obstacles.append((raw_dist, tp_dist, float(level), label))
+
+    if obstacles:
+        # Premier obstacle au-dessus de l'entrée, sans jamais sauter au suivant.
+        raw_dist, tp_dist, level, label = min(obstacles, key=lambda item: item[0])
+        sl_max_obstacle = tp_dist / float(min_rr) if tp_dist > 0 else 0.0
+        if tp_dist < floor_pct - 1e-9:
+            if verbose:
+                print(
+                    f"     ❌ Obstacle trop proche: {label} à {level:.4f}; "
+                    f"TP net {tp_dist:.2f}% < plancher {floor_pct:.2f}% "
+                    f"(buffer {buffer_pct:.3f}% = spread {spread_pct:.3f}% / 2 ticks {two_ticks_pct:.3f}%).",
+                    flush=True
+                )
+            return None, None
+        if tp_dist > upper_pct + 1e-9:
+            if verbose:
+                print(
+                    f"     ❌ Obstacle trop loin: {label} à {level:.4f}; "
+                    f"TP net {tp_dist:.2f}% > plafond admissible {upper_pct:.2f}% "
+                    f"(horizon {horizon_cap_pct:.2f}%).",
+                    flush=True
+                )
+            return None, None
+        if verbose:
+            print(
+                f"     🎯 Premier obstacle {label} à {level:.4f}; distance brute {raw_dist:.2f}%, "
+                f"buffer {buffer_pct:.3f}% → TP {tp_dist:.2f}%.", flush=True
+            )
+        return round(tp_dist, 2), label
+
+    # Aucun obstacle structurel: chercher le plus proche aimant dans la fenêtre.
+    valid_magnets = []
+    for level, label in magnets:
+        if level is None or float(level) <= entry:
+            continue
+        dist = (float(level) - entry) / entry * 100.0
+        if floor_pct - 1e-9 <= dist <= upper_pct + 1e-9:
+            valid_magnets.append((dist, label))
+    if valid_magnets:
+        dist, label = min(valid_magnets, key=lambda item: item[0])
+        if verbose:
+            print(f"     🎯 Aucun obstacle structurel; aimant {label} retenu à {dist:.2f}%.", flush=True)
+        return round(dist, 2), label
+
+    # En dernier recours, le mouvement mesuré par le plafond d'horizon lui-même.
+    if floor_pct - 1e-9 <= horizon_cap_pct <= upper_pct + 1e-9:
+        if verbose:
+            print(
+                f"     🎯 Aucun obstacle/aimant admissible; TP de mouvement mesuré "
+                f"HorizonCap à {horizon_cap_pct:.2f}%.", flush=True
+            )
+        return round(float(horizon_cap_pct), 2), "HorizonCap"
+
+    if verbose:
+        print(
+            f"     ❌ Aucun TP réaliste dans la fenêtre [{floor_pct:.2f}%, {upper_pct:.2f}%] "
+            f"(horizon {horizon_cap_pct:.2f}%, min R/R {min_rr:.1f}:1).",
+            flush=True
+        )
+    return None, None
+
 def calculate_intraday_rvol_from_hist(hist):
     if hist is None or hist.empty or not isinstance(hist.index, pd.DatetimeIndex):
         return None
@@ -1864,7 +2052,7 @@ def calculate_intraday_rvol_from_hist(hist):
     except Exception:
         return None
 
-def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
+def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None, session="morning", slot_min=None):
     if reject_stats is None:
         reject_stats = {}
     if regime is None:
@@ -2074,6 +2262,32 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
             reject_stats["sl"] = reject_stats.get("sl", 0) + 1
             return None
 
+        # Nouveau pré-contrôle d'admissibilité: le SL structurel reste strictement inchangé.
+        analysis_now = datetime.now(MONTREAL_TZ)
+        horizon_cap_pct, horizon_min = calculate_horizon_cap_pct(atr_pct, session, analysis_now)
+        min_rr = get_effective_min_rr(regime, slot_min)
+        sl_max_horizon = (horizon_cap_pct / min_rr) if horizon_cap_pct is not None and min_rr > 0 else None
+        if horizon_min <= 0:
+            _record_tp_sl_diagnostic(ticker, "stock", "HORIZON_EXPIRED", "Horizon effectif <= 0; aucun TP réaliste",
+                                     entry=price, sl_pct=sl_final, atr_pct=atr_pct,
+                                     horizon_effective_min=horizon_min, min_rr_effectif=min_rr,
+                                     sl_price=structural_sl.get("sl_price"), regime=regime.get("regime"), slot_min=slot_min)
+            if verbose:
+                print(f"     ❌ Horizon effectif {horizon_min:.1f} min <= 0: aucun TP réaliste.", flush=True)
+            reject_stats["tp"] = reject_stats.get("tp", 0) + 1
+            return None
+        if sl_max_horizon is not None and structural_sl["sl_pct"] > sl_max_horizon + 1e-9:
+            _record_tp_sl_diagnostic(ticker, "stock", "SL_HORIZON_MAX", "SL trop large pour l'horizon restant",
+                                     entry=price, sl_pct=structural_sl["sl_pct"], sl_max_horizon_pct=sl_max_horizon,
+                                     plafond_horizon_pct=horizon_cap_pct, horizon_effective_min=horizon_min,
+                                     min_rr_effectif=min_rr, atr_pct=atr_pct, sl_price=structural_sl.get("sl_price"),
+                                     regime=regime.get("regime"), slot_min=slot_min)
+            if verbose:
+                print(f"     ❌ SL {structural_sl['sl_pct']:.2f}% > SL max horizon {sl_max_horizon:.2f}% "
+                      f"(plafond horizon {horizon_cap_pct:.2f}%, min R/R {min_rr:.1f}).", flush=True)
+            reject_stats["sl"] = reject_stats.get("sl", 0) + 1
+            return None
+
         if verbose and structural_sl.get("widened"):
             print(
                 f"     📏 SL élargi au minimum (buffer → {structural_sl['sl_pct']:.2f}%)",
@@ -2106,7 +2320,6 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
         if verbose and weak_max_rr is not None:
             print(f"     🔒 R/R plafonné à {weak_max_rr:.1f}:1 (setup faible)", flush=True)
 
-        min_rr = get_min_rr_for_regime(regime)
         tp_candidates = _build_tp_candidates(
             entry=price, direction=direction,
             vwap=vwap, poc=poc,
@@ -2125,12 +2338,21 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
             upper_mult=INTRADAY_FILTERS.get("structural_tp_atr_upper_mult", 1.20),
             max_rr=weak_max_rr,
             verbose=verbose,
+            horizon_cap_pct=horizon_cap_pct,
+            spread_pct=spread_pct,
         )
         if tp_final is None:
-            _record_tp_sl_diagnostic(ticker, "stock", "TP_STRUCTURE", "Aucun TP structurel valide",
+            tp_reject_reason, _tp_diag = _tp_rejection_reason(
+                price, sl_final, min_rr, horizon_cap_pct, weak_max_rr, tp_candidates, spread_pct
+            ) if horizon_cap_pct is not None else ("Aucun TP structurel valide (fallback ATR)",
+                _tp_obstacle_diagnostic(price, tp_candidates, spread_pct, min_rr))
+            _record_tp_sl_diagnostic(ticker, "stock", "TP_STRUCTURE", tp_reject_reason,
                                      entry=price, sl_pct=sl_final, sl_price=structural_sl.get("sl_price"),
                                      atr_pct=atr_pct, atr_tp_reference=tp_ref_adj,
-                                     min_rr=min_rr, max_rr=weak_max_rr,
+                                     min_rr=min_rr, min_rr_effectif=min_rr, max_rr=weak_max_rr,
+                                     plafond_horizon_pct=horizon_cap_pct, sl_max_horizon_pct=sl_max_horizon,
+                                     horizon_effective_min=horizon_min, spread_pct=spread_pct,
+                                     **_tp_diag,
                                      tp_candidates=tp_candidates,
                                      atr_lower_mult=INTRADAY_FILTERS.get("structural_tp_atr_lower_mult", 0.25),
                                      atr_upper_mult=INTRADAY_FILTERS.get("structural_tp_atr_upper_mult", 1.20),
@@ -2145,6 +2367,9 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
                                      entry=price, tp_pct=tp_final, sl_pct=sl_final,
                                      rr=(tp_final / sl_final if sl_final else None), min_rr=min_rr,
                                      tp_source=tp_source_label, atr_pct=atr_pct,
+                                     plafond_horizon_pct=horizon_cap_pct, sl_max_horizon_pct=sl_max_horizon,
+                                     horizon_effective_min=horizon_min, min_rr_effectif=min_rr,
+                                     **_tp_obstacle_diagnostic(price, tp_candidates, spread_pct, min_rr),
                                      tp_candidates=tp_candidates, regime=regime.get("regime"))
             if verbose:
                 print(
@@ -2161,6 +2386,8 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
                                          entry=price, tp_pct=tp_final, sl_pct=sl_final,
                                          atr_pct=atr_pct, atr_hard_cap=atr_hard_cap,
                                          conviction=conv_label_prelim, inst_interest=inst_score,
+                                         min_rr_effectif=min_rr, plafond_horizon_pct=horizon_cap_pct,
+                                         sl_max_horizon_pct=sl_max_horizon, horizon_effective_min=horizon_min,
                                          tp_source=tp_source_label, regime=regime.get("regime"))
                 if verbose:
                     print(
@@ -2198,6 +2425,10 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
             "atr_pct": round(atr_pct, 2) if atr_pct is not None else None,
             "rvol_intraday": round(rvol, 2) if rvol is not None else None,
             "min_rr_regime": min_rr,
+            "min_rr_effectif": min_rr,
+            "plafond_horizon_pct": round(horizon_cap_pct, 3) if horizon_cap_pct is not None else None,
+            "sl_max_horizon_pct": round(sl_max_horizon, 3) if sl_max_horizon is not None else None,
+            "horizon_effective_min": round(horizon_min, 1),
             "tp_source": tp_source_label,
             "setup_type": (structure or {}).get("setup_type", "N/A"),
             "structure_level": (structure or {}).get("structure_level"),
@@ -2216,7 +2447,7 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None):
         reject_stats["exception"] = reject_stats.get("exception", 0) + 1
         return None
 
-def analyze_etf(ticker, regime=None, reject_stats=None):
+def analyze_etf(ticker, regime=None, reject_stats=None, session="morning", slot_min=None):
     if reject_stats is None:
         reject_stats = {}
     if regime is None:
@@ -2386,6 +2617,30 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
             reject_stats["sl"] = reject_stats.get("sl", 0) + 1
             return None
 
+        # Nouveau pré-contrôle d'admissibilité: aucun déplacement du SL structurel.
+        analysis_now = datetime.now(MONTREAL_TZ)
+        horizon_cap_pct, horizon_min = calculate_horizon_cap_pct(atr_pct, session, analysis_now)
+        min_rr = get_effective_min_rr(regime, slot_min)
+        sl_max_horizon = (horizon_cap_pct / min_rr) if horizon_cap_pct is not None and min_rr > 0 else None
+        if horizon_min <= 0:
+            _record_tp_sl_diagnostic(ticker, "etf", "HORIZON_EXPIRED", "Horizon effectif <= 0; aucun TP réaliste",
+                                     entry=price, sl_pct=sl_final, atr_pct=atr_pct,
+                                     horizon_effective_min=horizon_min, min_rr_effectif=min_rr,
+                                     sl_price=structural_sl.get("sl_price"), regime=regime.get("regime"), slot_min=slot_min)
+            print(f"  ❌ ETF {ticker}: horizon effectif {horizon_min:.1f} min <= 0; aucun TP réaliste.", flush=True)
+            reject_stats["tp"] = reject_stats.get("tp", 0) + 1
+            return None
+        if sl_max_horizon is not None and structural_sl["sl_pct"] > sl_max_horizon + 1e-9:
+            _record_tp_sl_diagnostic(ticker, "etf", "SL_HORIZON_MAX", "SL trop large pour l'horizon restant",
+                                     entry=price, sl_pct=structural_sl["sl_pct"], sl_max_horizon_pct=sl_max_horizon,
+                                     plafond_horizon_pct=horizon_cap_pct, horizon_effective_min=horizon_min,
+                                     min_rr_effectif=min_rr, atr_pct=atr_pct, sl_price=structural_sl.get("sl_price"),
+                                     regime=regime.get("regime"), slot_min=slot_min)
+            print(f"  ❌ ETF {ticker}: SL {structural_sl['sl_pct']:.2f}% > SL max horizon {sl_max_horizon:.2f}% "
+                  f"(plafond horizon {horizon_cap_pct:.2f}%, min R/R {min_rr:.1f}).", flush=True)
+            reject_stats["sl"] = reject_stats.get("sl", 0) + 1
+            return None
+
         l2_result = calculate_synthetic_l2(
             ticker=ticker, direction=direction, current_price=price,
             spread_pct=spread_pct, vwap=vwap, poc=poc, verbose=False,
@@ -2410,7 +2665,6 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
         )
         weak_max_rr = get_weak_setup_max_rr(conv_label_prelim, inst_score)
 
-        min_rr = get_min_rr_for_regime(regime)
         tp_candidates = _build_tp_candidates(
             entry=price, direction=direction,
             vwap=vwap, poc=poc,
@@ -2429,12 +2683,22 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
             upper_mult=INTRADAY_FILTERS.get("structural_tp_atr_upper_mult", 1.20),
             max_rr=weak_max_rr,
             verbose=False,
+            horizon_cap_pct=horizon_cap_pct,
+            spread_pct=spread_pct,
         )
         if tp_final is None:
-            _record_tp_sl_diagnostic(ticker, "etf", "TP_STRUCTURE", "Aucun TP structurel valide",
+            tp_reject_reason, _tp_diag = _tp_rejection_reason(
+                price, sl_final, min_rr, horizon_cap_pct, weak_max_rr, tp_candidates, spread_pct
+            ) if horizon_cap_pct is not None else ("Aucun TP structurel valide (fallback ATR)",
+                _tp_obstacle_diagnostic(price, tp_candidates, spread_pct, min_rr))
+            _record_tp_sl_diagnostic(ticker, "etf", "TP_STRUCTURE", tp_reject_reason,
                                      entry=price, sl_pct=sl_final, sl_price=structural_sl.get("sl_price"),
                                      atr_pct=atr_pct, atr_tp_reference=tp_ref_adj,
-                                     min_rr=min_rr, max_rr=weak_max_rr, tp_candidates=tp_candidates,
+                                     min_rr=min_rr, min_rr_effectif=min_rr, max_rr=weak_max_rr,
+                                     plafond_horizon_pct=horizon_cap_pct, sl_max_horizon_pct=sl_max_horizon,
+                                     horizon_effective_min=horizon_min, spread_pct=spread_pct,
+                                     **_tp_diag,
+                                     tp_candidates=tp_candidates,
                                      atr_lower_mult=INTRADAY_FILTERS.get("structural_tp_atr_lower_mult", 0.25),
                                      atr_upper_mult=INTRADAY_FILTERS.get("structural_tp_atr_upper_mult", 1.20),
                                      regime=regime.get("regime"), conviction=conv_label_prelim)
@@ -2447,6 +2711,9 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
                                      entry=price, tp_pct=tp_final, sl_pct=sl_final,
                                      rr=(tp_final / sl_final if sl_final else None), min_rr=min_rr,
                                      tp_source=tp_source_label, atr_pct=atr_pct,
+                                     plafond_horizon_pct=horizon_cap_pct, sl_max_horizon_pct=sl_max_horizon,
+                                     horizon_effective_min=horizon_min, min_rr_effectif=min_rr,
+                                     **_tp_obstacle_diagnostic(price, tp_candidates, spread_pct, min_rr),
                                      tp_candidates=tp_candidates, regime=regime.get("regime"))
             print(
                 f"  ❌ ETF {ticker}: R/R final {tp_final/sl_final:.2f}:1 < min {min_rr:.1f}:1",
@@ -2462,6 +2729,8 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
                                          entry=price, tp_pct=tp_final, sl_pct=sl_final,
                                          atr_pct=atr_pct, atr_hard_cap=atr_hard_cap,
                                          conviction=conv_label_prelim, inst_interest=inst_score,
+                                         min_rr_effectif=min_rr, plafond_horizon_pct=horizon_cap_pct,
+                                         sl_max_horizon_pct=sl_max_horizon, horizon_effective_min=horizon_min,
                                          tp_source=tp_source_label, regime=regime.get("regime"))
                 print(
                     f"  ❌ ETF {ticker}: garde-fou cohérence TP {tp_final:.2f}% > cap ATR "
@@ -2487,6 +2756,10 @@ def analyze_etf(ticker, regime=None, reject_stats=None):
             "atr_pct": round(atr_pct, 2) if atr_pct is not None else None,
             "rvol_intraday": round(rvol, 2) if rvol is not None else None,
             "min_rr_regime": min_rr,
+            "min_rr_effectif": min_rr,
+            "plafond_horizon_pct": round(horizon_cap_pct, 3) if horizon_cap_pct is not None else None,
+            "sl_max_horizon_pct": round(sl_max_horizon, 3) if sl_max_horizon is not None else None,
+            "horizon_effective_min": round(horizon_min, 1),
             "tp_source": tp_source_label,
             "short_ratio": short_ratio, "vwap": vwap, "poc": poc,
             "synthetic_l2_score": l2_score, "synthetic_l2_label": l2_label,
@@ -2836,11 +3109,11 @@ def wait_until_minute(target_total_min):
             print(f"💤 ... encore {remaining} min avant {_fmt_min(target_total_min)} — en attente LIVE", flush=True)
             last_heartbeat = now
 
-def run_scan(now, session):
+def run_scan(now, session, slot_min=None):
     """v4.5 — un scan complet, extrait de main() pour pouvoir être isolé par un
     try/except : une erreur ici n'empêche plus les créneaux suivants."""
     print(f"\n▶️ ===== DÉBUT SCAN {now.strftime('%H:%M')} (session {session}) =====", flush=True)
-    print(f"📊 Scan à {now.strftime('%H:%M')} (session {session})", flush=True)
+    print(f"📊 Scan à {now.strftime('%H:%M')} (session {session}, créneau {_fmt_min(slot_min) if slot_min is not None else 'non précisé'})", flush=True)
     t_scan0 = time.time()
     _reset_data_errors()
     TP_SL_DIAGNOSTICS.clear()
@@ -2867,7 +3140,7 @@ def run_scan(now, session):
     print(f"🧭 Univers ETF actif: {'Inverse ETFs (Risk-off)' if risk_off else 'ETFs standards'} ({len(active_etfs)})", flush=True)
     for ticker in active_stocks:
         print(f"  - {ticker}:", flush=True)
-        data = analyze_stock(ticker, regime=regime, verbose=True, reject_stats=stocks_reject)
+        data = analyze_stock(ticker, regime=regime, verbose=True, reject_stats=stocks_reject, session=session, slot_min=slot_min)
         if data:
             stocks_results.append(data)
             l2_display = f"L2:{data.get('synthetic_l2_score', 50):.0f}"
@@ -2883,7 +3156,7 @@ def run_scan(now, session):
     etfs_results = []
     for ticker in active_etfs:
         print(f"  - {ticker}...", end=" ", flush=True)
-        data = analyze_etf(ticker, regime=regime, reject_stats=etfs_reject)
+        data = analyze_etf(ticker, regime=regime, reject_stats=etfs_reject, session=session, slot_min=slot_min)
         if data:
             etfs_results.append(data)
             l2_display = f"L2:{data.get('synthetic_l2_score', 50):.0f}"
@@ -3097,7 +3370,7 @@ def main():
         if late > 0:
             print(f"🔁 Rattrapage du créneau {_fmt_min(nxt)} (démarrage avec {late} min de retard).", flush=True)
         try:
-            run_scan(now, session)
+            run_scan(now, session, slot_min=nxt)
         except Exception as e:
             import traceback
             traceback.print_exc()
