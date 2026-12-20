@@ -115,19 +115,14 @@
 #   supplémentaires (créneau manqué, scan en échec) désactivés par défaut :
 #   scheduling.notify_missed_slot / notify_scan_failure.
 #
-# >>> v4.8 — ÉLIGIBILITÉ TELEGRAM PAR VERDICT/CONVICTION (2026-12-14) <<<
-#   E1. Seuls les candidats Verdict ∈ {Strong, Favorable} ET Conviction ∈
-#       {High, Moderate} peuvent être retenus pour l'envoi Telegram.
-#       Le filtre s'applique AVANT la sélection (score de priorité / règles de
-#       diversité) : un candidat éligible est retenu même s'il a un L2 ou un
-#       score de priorité plus bas qu'un candidat non éligible.
-#       Fini les setups « Conviction: Low » (même avec Verdict Strong/Favorable)
-#       et les setups Verdict « Mixed ».
-#   E2. Aucun candidat éligible -> message « No valid setup », dont la ligne de
-#       motifs mentionne désormais le critère Verdict/Conviction.
-#   E3. Script épuré pour l’exécution manuelle sur Wealthsimple.
-#   Les filtres d'analyse en amont, les paliers de taille et le format des
-#   messages Telegram restent inchangés hors des ajustements explicitement listés.
+# >>> v4.10 — PRIORITÉ D'ADMISSIBILITÉ TELEGRAM (2026-12-20) <<<
+#   E1. Strong/Favorable High ou Moderate : admissibles normalement.
+#   E2. Strong/Low >=3/5 : pleinement admissible, sans condition de repli.
+#   E3. Favorable/Low >=3/5 : admissible uniquement en repli, si aucun
+#       Strong/Favorable High ou Moderate n'est sélectionné.
+#   E4. Mixed et Low avec moins de 3/5 critères verts restent exclus.
+#   Le comptage Low conserve les seuils adaptés aux ETF inversés.
+#   Filtres d'analyse, SL/TP, sizing et format Telegram inchangés.
 # ============================================================
 
 import requests
@@ -2988,88 +2983,85 @@ TELEGRAM_ELIGIBILITY = {
     "enabled": True,
     "verdicts": ("Strong", "Favorable"),
     "convictions": ("High", "Moderate"),
+    "low_min_green": 3,
 }
 
+
+def _telegram_green_count(cand):
+    """Compte les 5 critères verts avec les seuils propres aux ETF inversés."""
+    return _green_count_for_conviction(
+        cand["direction"], cand["gap"], cand["vol_ratio"], cand.get("vwap"),
+        cand["price"], cand["inst_interest"], cand.get("poc"),
+        cand.get("synthetic_l2_score", 50), cand.get("is_inverse_etf", False),
+        cand.get("is_inverse_1x", False),
+    )
+
+
 def _filter_telegram_eligible(stocks_results, etfs_results, market_bias):
-    """v4.8 — E1 : ne garde que les candidats Verdict Strong/Favorable ET
-    Conviction High/Moderate. Appliqué avant la sélection top-down, donc un
-    candidat éligible passe devant un candidat non éligible même si ce dernier
-    a un meilleur score de priorité / L2."""
+    """Sépare les candidats Telegram normaux des Favorable/Low de repli.
+
+    Normaux : Strong/Favorable High ou Moderate, et Strong/Low avec >=3/5 verts.
+    Repli : Favorable/Low avec >=3/5 verts, utilisable seulement si aucun
+    Strong/Favorable High ou Moderate n'est finalement sélectionné.
+    Mixed et les Low avec moins de 3/5 verts sont toujours exclus.
+    """
     if not TELEGRAM_ELIGIBILITY.get("enabled", True):
-        return stocks_results, etfs_results
+        return stocks_results, etfs_results, [], []
 
     ok_v = TELEGRAM_ELIGIBILITY["verdicts"]
     ok_c = TELEGRAM_ELIGIBILITY["convictions"]
+    low_min = int(TELEGRAM_ELIGIBILITY.get("low_min_green", 3))
 
-    def _keep(cands, label):
-        kept, dropped = [], []
+    def _split(cands, label):
+        primary, fallback, dropped = [], [], []
         for cand in cands:
-            v, c = _grade(cand, market_bias)
-            if v in ok_v and c in ok_c:
-                kept.append(cand)
+            verdict, conviction = _grade(cand, market_bias)
+            green_count = _telegram_green_count(cand) if conviction == "Low" else None
+
+            if verdict not in ok_v:
+                dropped.append(f"{cand['ticker']} ({verdict}/{conviction})")
+            elif conviction in ok_c:
+                primary.append(cand)
+            elif conviction == "Low" and green_count >= low_min:
+                if verdict == "Strong":
+                    primary.append(cand)
+                    print(
+                        f"  ✅ {label} Strong/Low pleinement admissible : "
+                        f"{cand['ticker']} ({green_count}/5 verts)",
+                        flush=True
+                    )
+                elif verdict == "Favorable":
+                    fallback.append(cand)
+                    print(
+                        f"  🟡 {label} Favorable/Low placé en repli : "
+                        f"{cand['ticker']} ({green_count}/5 verts)",
+                        flush=True
+                    )
             else:
-                dropped.append(f"{cand['ticker']} {cand['direction']} ({v}/{c})")
+                detail = f", {green_count}/5 verts" if conviction == "Low" else ""
+                dropped.append(f"{cand['ticker']} ({verdict}/{conviction}{detail})")
+
         if dropped:
-            print(f"  🚫 {label} non éligibles Telegram (Verdict/Conviction) : " + ", ".join(dropped), flush=True)
-        return kept
+            print(
+                f"  🚫 {label} non éligibles Telegram (Verdict/Conviction) : "
+                + ", ".join(dropped),
+                flush=True
+            )
+        return primary, fallback
 
-    stocks_ok = _keep(stocks_results, "STOCKS")
-    etfs_ok = _keep(etfs_results, "ETFS")
+    stocks_primary, stocks_fallback = _split(stocks_results, "STOCKS")
+    etfs_primary, etfs_fallback = _split(etfs_results, "ETFS")
+
     print(
-        f"✅ Éligibles Telegram (Strong/Favorable + High/Moderate) : "
-        f"{len(stocks_ok)}/{len(stocks_results)} stocks, {len(etfs_ok)}/{len(etfs_results)} ETFs",
+        f"✅ Éligibles Telegram prioritaires : "
+        f"{len(stocks_primary)}/{len(stocks_results)} stocks, "
+        f"{len(etfs_primary)}/{len(etfs_results)} ETFs (dont inversés) | "
+        f"Favorable/Low en repli : {len(stocks_fallback)} stocks, "
+        f"{len(etfs_fallback)} ETFs",
         flush=True
     )
-    return stocks_ok, etfs_ok
+    return stocks_primary, etfs_primary, stocks_fallback, etfs_fallback
 
-
-# Exception encadrée : un seul STOCK Strong/Low avec au moins 3 critères verts
-# sur 5, uniquement si aucun candidat normal (High/Moderate) n'est sélectionné.
-# Aucun ETF Low n'est admis par cette exception.
-TELEGRAM_LOW_EXCEPTION = {
-    "enabled": True,
-    "shadow_mode": False,  # False = règle opérationnelle et envoi Telegram
-    "verdicts": ("Strong",),
-    "min_green": 3,
-    "stocks_only": True,
-}
-
-
-def _pick_low_exception(stocks, etfs, bias):
-    """Retourne au plus un stock Strong/Low (>=3/5), sans relâcher les filtres amont."""
-    cfg = TELEGRAM_LOW_EXCEPTION
-    if not cfg.get("enabled", False):
-        return []
-
-    pool = []
-    # La règle d'exception vise explicitement les actions, pas les ETF.
-    candidate_groups = ((stocks, False),) if cfg.get("stocks_only", True) else ((stocks, False), (etfs, True))
-    for candidates, is_etf in candidate_groups:
-        for candidate in candidates:
-            if candidate.get("direction") != "LONG":
-                continue
-            verdict, conviction = _grade(candidate, bias)
-            green_count = count_green_criteria(candidate)
-            if (conviction == "Low"
-                    and verdict in cfg.get("verdicts", ("Strong",))
-                    and green_count >= int(cfg.get("min_green", 3))):
-                priority = calculate_priority_score(candidate, bias, is_etf)
-                pool.append((priority, candidate, is_etf, green_count))
-
-    if not pool:
-        print("  ℹ️ Exception Low : aucun candidat ne satisfait les critères.", flush=True)
-        return []
-
-    # Tri stable : score de priorité décroissant, ordre d'analyse en cas d'égalité.
-    pool.sort(key=lambda item: item[0], reverse=True)
-    priority, best, is_etf, green_count = pool[0]
-    print(
-        f"  🟡 Exception STOCK Strong/Low admissible : {best['ticker']} {best['direction']} "
-        f"| Verdict=Strong | Conviction=Low | critères verts={green_count}/5 "
-        f"| priorité={priority:.2f} | candidats admissibles={len(pool)}",
-        flush=True
-    )
-    return [(best, is_etf)]
 
 def requote_selected(selected_items):
     """v4.5 — re-cote les setups retenus juste avant l'envoi (au plus 2 appels).
@@ -3174,32 +3166,40 @@ def run_scan(now, session, slot_min=None):
 
     print(f"🧠 SYNTHETIC L2 déjà intégré au pipeline (calculé pré-calibration TP).", flush=True)
 
-    # v4.3 — F5 : sélection top-down stricte avec règles de diversité
-    # v4.8 — E1 : filtre d'éligibilité Verdict/Conviction AVANT la sélection
-    stocks_eligible, etfs_eligible = _filter_telegram_eligible(
+    # Admissibilité Telegram :
+    # - Strong/Favorable High ou Moderate : priorité normale.
+    # - Strong/Low >=3/5 : pleinement admissible, sans condition de repli.
+    # - Favorable/Low >=3/5 : activé seulement si aucun High/Moderate
+    #   n'est présent dans la sélection finale prioritaire.
+    (stocks_primary, etfs_primary,
+     stocks_fallback, etfs_fallback) = _filter_telegram_eligible(
         stocks_results, etfs_results, market_bias
     )
     selected_items = _select_top_candidates_with_diversity_rules(
-        stocks_eligible, etfs_eligible, market_bias
+        stocks_primary, etfs_primary, market_bias
     )
 
-    # Exception STOCK Strong/Low uniquement si la sélection normale est vide.
-    # On examine les candidats analysés en amont du filtre Telegram v4.8 :
-    # les filtres d'analyse/rejets restent donc pleinement applicables.
-    if not selected_items and TELEGRAM_LOW_EXCEPTION.get("enabled", False):
-        low_stocks = [x for x in stocks_results if not (risk_off and (not x.get("rs_valid") or x.get("rs20") is None or x.get("rs5") is None))]
-        low_pick = _pick_low_exception(low_stocks, etfs_results, market_bias)
-        if low_pick:
-            if TELEGRAM_LOW_EXCEPTION.get("shadow_mode", False):
-                candidate = low_pick[0][0]
-                print(
-                    f"  👁️ [SHADOW] Exception Low non envoyée : "
-                    f"{candidate['ticker']} {candidate['direction']}",
-                    flush=True
-                )
-            else:
-                selected_items = low_pick
-                print("  🚀 Exception Low activée : le setup sera envoyé via le pipeline normal.", flush=True)
+    selected_high_moderate = any(
+        _grade(candidate, market_bias)[1] in ("High", "Moderate")
+        for candidate, _is_etf in selected_items
+    )
+    if not selected_high_moderate and (stocks_fallback or etfs_fallback):
+        print(
+            "  🔓 Aucun Strong/Favorable High ou Moderate sélectionné : "
+            "activation du repli Favorable/Low (>=3/5).",
+            flush=True
+        )
+        selected_items = _select_top_candidates_with_diversity_rules(
+            stocks_primary + stocks_fallback,
+            etfs_primary + etfs_fallback,
+            market_bias
+        )
+    elif selected_high_moderate:
+        print(
+            "  🔒 Favorable/Low exclu du choix final : au moins un "
+            "Strong/Favorable High ou Moderate a été sélectionné.",
+            flush=True
+        )
 
     requote_selected(selected_items)   # v4.5 — R6
     for _d, _e in selected_items:      # v4.7 : information dans les LOGS uniquement (messages Telegram inchangés)
