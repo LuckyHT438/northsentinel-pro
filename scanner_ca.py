@@ -1598,7 +1598,7 @@ def get_effective_min_rr(regime, slot_min=None):
     return float(get_min_rr_for_regime(regime))
 
 
-def calculate_horizon_cap_pct(atr_daily_pct, session, analysis_now=None):
+def calculate_horizon_cap_pct(atr_daily_pct, session, analysis_now=None, slot_min=None):
     """Plafond de mouvement restant selon l'ATR daily et le temps réellement disponible.
 
     Retourne (plafond_pct, horizon_effectif_min). None comme plafond signifie
@@ -1608,9 +1608,15 @@ def calculate_horizon_cap_pct(atr_daily_pct, session, analysis_now=None):
         analysis_now = datetime.now(MONTREAL_TZ)
     if analysis_now.tzinfo is None:
         analysis_now = MONTREAL_TZ.localize(analysis_now)
-    cutoff_min = (12 * 60 + 15) if session == "morning" else (15 * 60 + 55)
     now_min = analysis_now.hour * 60 + analysis_now.minute + analysis_now.second / 60.0
-    horizon_min = cutoff_min - now_min - 0.5  # latence manuelle
+    if session == "morning":
+        # Chaque scan AM dispose de 90 minutes au maximum, avec échéance
+        # plafonnée à 12:15 ET pour éviter de prolonger dans la Dead Zone.
+        scan_start_min = float(slot_min) if slot_min is not None else now_min
+        cutoff_min = min(scan_start_min + 90.0, 12 * 60 + 15)
+    else:
+        cutoff_min = 15 * 60 + 55
+    horizon_min = cutoff_min - now_min - 1.0  # latence manuelle
     if horizon_min <= 0:
         return 0.0, horizon_min
     try:
@@ -2420,7 +2426,7 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None, session=
 
         # Nouveau pré-contrôle d'admissibilité: le SL structurel reste strictement inchangé.
         analysis_now = datetime.now(MONTREAL_TZ)
-        horizon_cap_pct, horizon_min = calculate_horizon_cap_pct(atr_pct, session, analysis_now)
+        horizon_cap_pct, horizon_min = calculate_horizon_cap_pct(atr_pct, session, analysis_now, slot_min)
         min_rr = get_effective_min_rr(regime, slot_min)
         sl_max_horizon = (horizon_cap_pct / min_rr) if horizon_cap_pct is not None and min_rr > 0 else None
         if horizon_min <= 0:
@@ -2777,7 +2783,7 @@ def analyze_etf(ticker, regime=None, reject_stats=None, session="morning", slot_
 
         # Nouveau pré-contrôle d'admissibilité: aucun déplacement du SL structurel.
         analysis_now = datetime.now(MONTREAL_TZ)
-        horizon_cap_pct, horizon_min = calculate_horizon_cap_pct(atr_pct, session, analysis_now)
+        horizon_cap_pct, horizon_min = calculate_horizon_cap_pct(atr_pct, session, analysis_now, slot_min)
         min_rr = get_effective_min_rr(regime, slot_min)
         sl_max_horizon = (horizon_cap_pct / min_rr) if horizon_cap_pct is not None and min_rr > 0 else None
         if horizon_min <= 0:
