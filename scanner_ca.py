@@ -2047,6 +2047,97 @@ def calculate_intraday_rvol_from_hist(hist):
     except Exception:
         return None
 
+def _log_score_threshold_dossier(ticker, instrument_type, threshold, scope):
+    """Logue le dossier technique complet de tout candidat ayant atteint le seuil de score,
+    indépendamment de son acceptation finale ou de sa sélection Telegram."""
+    score = scope.get("score")
+    if not isinstance(score, (int, float)) or score < threshold:
+        return
+
+    is_inverse = bool(scope.get("is_inverse_etf", False))
+    label = "ETF inversé" if is_inverse else ("ETF classique" if instrument_type == "etf" else "STOCK")
+    print(
+        f"\\n  🧾 DOSSIER TECHNIQUE — {label} {ticker} — "
+        f"SCORE QUALIFIANT {score}/{7 if instrument_type == 'stock' else 5} "
+        f"(seuil {threshold})",
+        flush=True
+    )
+
+    def _fmt_num(value, digits=2):
+        return f"{value:.{digits}f}" if isinstance(value, (int, float)) else "N/A"
+
+    rvol = scope.get("rvol")
+    vol_ratio = scope.get("vol_ratio", scope.get("vol_signal"))
+    print(
+        f"     📊 Score: {score}/{7 if instrument_type == 'stock' else 5} | "
+        f"Gap: {_fmt_num(scope.get('gap'))}% | Vol: x{_fmt_num(vol_ratio)} | "
+        f"RVOL: {'x' + _fmt_num(rvol) if isinstance(rvol, (int, float)) else 'N/A'} | "
+        f"Direction: {scope.get('direction', 'N/A')}",
+        flush=True
+    )
+    print(
+        f"     🏛️ Inst. Interest: {scope.get('inst_score', scope.get('inst_interest', 'N/A'))}/10 | "
+        f"Spread: {_fmt_num(scope.get('spread_pct'))}% | "
+        f"Prix/Entrée: {_fmt_num(scope.get('price'))}",
+        flush=True
+    )
+
+    calib = scope.get("tp_calib_trace") or scope.get("tp_calibration") or {}
+    if calib:
+        before = calib.get("before")
+        after = calib.get("after")
+        print(
+            f"     🎛️ TP calib: base {_fmt_num(before)}% × "
+            f"{_fmt_num(calib.get('mult_regime'))}(régime {calib.get('regime_name', 'N/A')}) × "
+            f"{_fmt_num(calib.get('mult_conviction'))}(conv {calib.get('conviction', 'N/A')}) × "
+            f"{_fmt_num(calib.get('mult_inst'))}(inst {calib.get('inst_interest', 'N/A')}) "
+            f"→ cap {_fmt_num(calib.get('time_cap'))}% "
+            f"(ATR titre {_fmt_num(calib.get('atr_pct'))}%) = {_fmt_num(after)}%",
+            flush=True
+        )
+    else:
+        print("     🎛️ TP calib: non calculé à l'étape du rejet / indisponible", flush=True)
+
+    sl_pct = scope.get("sl_final", scope.get("sl_pct"))
+    tp_pct = scope.get("tp_final", scope.get("tp_pct"))
+    min_rr = scope.get("min_rr", scope.get("min_rr_effectif"))
+    rr = (tp_pct / sl_pct) if isinstance(tp_pct, (int, float)) and isinstance(sl_pct, (int, float)) and sl_pct > 0 else None
+    print(
+        f"     🛑 SL: {_fmt_num(sl_pct)}% | TP: {_fmt_num(tp_pct)}% "
+        f"| R/R: {_fmt_num(rr)}:1 | R/R min: {_fmt_num(min_rr)}:1 | "
+        f"R/R max: {_fmt_num(scope.get('weak_max_rr'))}",
+        flush=True
+    )
+    print(
+        f"     🧭 Régime: {scope.get('regime', {}).get('regime', 'N/A') if isinstance(scope.get('regime'), dict) else scope.get('regime', 'N/A')} | "
+        f"Conviction préliminaire: {scope.get('conv_label_prelim', 'N/A')} | "
+        f"ATR: {_fmt_num(scope.get('atr_pct'))}% | "
+        f"VWAP: {_fmt_num(scope.get('vwap'))} | POC: {_fmt_num(scope.get('poc'))} | "
+        f"Synthetic L2: {_fmt_num(scope.get('l2_score', scope.get('synthetic_l2_score')))}",
+        flush=True
+    )
+
+    diagnostic_keys = (
+        "entry", "price", "gap", "spread_pct", "vol_ratio", "vol_signal", "rvol",
+        "inst_score", "atr_pct", "atr_tp_reference", "tp_ref_adj", "sl_pct",
+        "sl_final", "sl_price", "sl_max_horizon", "horizon_cap_pct", "horizon_min",
+        "min_rr", "weak_max_rr", "tp_final", "tp_source_label", "tp_candidates",
+        "structure", "structural_sl", "tp_calib_trace", "tp_reject_reason",
+        "conv_label_prelim", "l2_score", "l2_label", "vwap", "poc",
+        "is_inverse_etf", "is_inverse_1x", "aum", "confidence", "setup_type",
+        "inst_details", "daily_ctx", "tp_ref", "tp_ref_adj", "trail_adj",
+        "float_shares", "beta", "short_ratio", "sma50", "rsi", "sma20",
+        "news", "vol_ratio_raw", "vol_signal", "aum_m", "exchange",
+        "regime"
+    )
+    detail = {key: scope.get(key) for key in diagnostic_keys if key in scope}
+    print(
+        "     🧾 Dossier TP/SL technique: "
+        + json.dumps(detail, ensure_ascii=False, default=str, separators=(",", ":")),
+        flush=True
+    )
+
+
 def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None, session="morning", slot_min=None):
     if reject_stats is None:
         reject_stats = {}
@@ -2441,6 +2532,8 @@ def analyze_stock(ticker, regime=None, verbose=True, reject_stats=None, session=
             print(f"  ⚠️ Ticker indisponible: {type(e).__name__}: {e}", flush=True)
         reject_stats["exception"] = reject_stats.get("exception", 0) + 1
         return None
+    finally:
+        _log_score_threshold_dossier(ticker, "stock", SCORE_MIN_STOCKS, locals())
 
 def analyze_etf(ticker, regime=None, reject_stats=None, session="morning", slot_min=None):
     if reject_stats is None:
@@ -2773,6 +2866,8 @@ def analyze_etf(ticker, regime=None, reject_stats=None, session="morning", slot_
         print(f"  ⚠️ ETF indisponible ({ticker}): {type(e).__name__}: {e}", flush=True)
         reject_stats["exception"] = reject_stats.get("exception", 0) + 1
         return None
+    finally:
+        _log_score_threshold_dossier(ticker, "etf", SCORE_MIN_ETFS, locals())
 
 def calculate_quantity(entry, stop, capital, risk_pct, max_cap_pct):
     risk_amount = capital * risk_pct
