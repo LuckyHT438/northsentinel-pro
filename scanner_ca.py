@@ -1608,9 +1608,9 @@ def calculate_horizon_cap_pct(atr_daily_pct, session, analysis_now=None):
         analysis_now = datetime.now(MONTREAL_TZ)
     if analysis_now.tzinfo is None:
         analysis_now = MONTREAL_TZ.localize(analysis_now)
-    cutoff_min = (13 * 60 + 55) if session == "morning" else (15 * 60 + 55)
+    cutoff_min = (12 * 60 + 15) if session == "morning" else (15 * 60 + 55)
     now_min = analysis_now.hour * 60 + analysis_now.minute + analysis_now.second / 60.0
-    horizon_min = cutoff_min - now_min - 1.0  # latence manuelle
+    horizon_min = cutoff_min - now_min - 0.5  # latence manuelle
     if horizon_min <= 0:
         return 0.0, horizon_min
     try:
@@ -3301,6 +3301,34 @@ def _best_non_admitted_candidate(candidates, is_etf, market_bias):
     return candidate, reason
 
 
+def _watch_reason_english(reason):
+    """Translate the scanner's French rejection details for Telegram."""
+    translations = {
+        "SL structurel hors bornes MAX": "Structural stop loss exceeds the maximum limit",
+        "SL structurel indisponible/invalide": "Structural stop loss is unavailable or invalid",
+        "Horizon effectif <= 0; aucun TP réaliste": "Effective horizon is zero or less; no realistic take profit",
+        "SL trop large pour l'horizon restant": "Stop loss is too wide for the remaining time horizon",
+        "R/R final inférieur au minimum": "Final risk/reward is below the minimum",
+        "TP supérieur au plafond ATR": "Take profit exceeds the ATR cap",
+        "Premier obstacle trop proche: distance TP nette inférieure au plancher R/R": "First obstacle is too close: net take-profit distance is below the minimum risk/reward threshold",
+        "Premier obstacle trop loin: distance TP nette supérieure au plafond admissible": "First obstacle is too far: net take-profit distance exceeds the allowed maximum",
+    }
+    translated = reason
+    for french, english in translations.items():
+        translated = translated.replace(french, english)
+    translated = translated.replace("priorité", "priority")
+    translated = translated.replace("Direction ", "Direction ")
+    translated = translated.replace("non admise : stratégie LONG only.", "is not allowed: LONG-only strategy.")
+    translated = translated.replace("Combinaison Verdict/Conviction", "Verdict/Conviction combination")
+    translated = translated.replace("non couverte par les règles d'admissibilité Telegram.", "is not covered by Telegram eligibility rules.")
+    translated = translated.replace("Verdict ", "Verdict ")
+    translated = translated.replace("non admissible pour Telegram", "is not eligible for Telegram")
+    translated = translated.replace("verdicts autorisés : Strong/Favorable", "allowed verdicts: Strong/Favorable")
+    translated = translated.replace("Conviction Low :", "Low conviction:")
+    translated = translated.replace("critères verts (minimum requis :", "green criteria (minimum required:")
+    return translated
+
+
 def _build_watch_only_section(stocks_results, etfs_results, market_bias):
     """Construit la section de surveillance à partir des meilleurs rejets Telegram."""
     diagnostic_stocks = [c for c in WATCH_ONLY_CANDIDATES if c.get("instrument_type") == "stock"]
@@ -3312,8 +3340,8 @@ def _build_watch_only_section(stocks_results, etfs_results, market_bias):
         return ""
 
     parts = [
-        "<b>SETUPS TO WATCH ONLY — NOT APPROVED</b>\n",
-        "These interesting candidates do not meet all Telegram eligibility requirements.\n",
+        "<b>SETUPS TO WATCH ONLY</b>\n",
+        "These candidates do not meet some key eligibility requirements.\n",
     ]
 
     watch_candidates = []
@@ -3332,7 +3360,7 @@ def _build_watch_only_section(stocks_results, etfs_results, market_bias):
         rr = (float(tp_pct) / float(sl_pct)) if tp_pct is not None and sl_pct is not None and float(sl_pct) > 0 else None
 
         if is_etf:
-            instrument_label = "ETF INVERSÉ" if candidate.get("is_inverse_etf", False) else "ETF"
+            instrument_label = "INVERSE ETF" if candidate.get("is_inverse_etf", False) else "ETF"
             parts.append(f"\n📊 <b>{instrument_label} — {candidate['ticker']}</b>\n")
             parts.append(f"• Technical Score: {candidate.get('score', 'N/A')}/5\n")
         else:
@@ -3340,8 +3368,8 @@ def _build_watch_only_section(stocks_results, etfs_results, market_bias):
 
         parts.append(f"• Verdict: {verdict}\n")
         parts.append(f"• Conviction: {conviction}\n")
-        sl_display = f"${format_price(sl_price)}" if sl_price is not None else "N/A (rejet avant validation SL)"
-        tp_display = f"${format_price(tp_price)}" if tp_price is not None else "N/A (aucun TP validé)"
+        sl_display = f"${format_price(sl_price)}" if sl_price is not None else "N/A (SL not validated)"
+        tp_display = f"${format_price(tp_price)}" if tp_price is not None else "N/A (no valid TP)"
         rr_display = f"{rr:.2f}" if rr is not None else "N/A"
         parts.append(
             f"🎯 Entry: ${format_price(entry)}    🛑 Stop Loss: {sl_display}\n"
@@ -3349,7 +3377,7 @@ def _build_watch_only_section(stocks_results, etfs_results, market_bias):
         parts.append(
             f"💰 Take Profit: {tp_display}   ⚖️ Risk/Reward: {rr_display}\n"
         )
-        parts.append(f"\n⚠️ <b>Reason not admitted:</b> {reason}\n")
+        parts.append(f"\n⚠️ <b>Reason not admitted:</b> {_watch_reason_english(reason)}\n")
         if index < len(watch_candidates) - 1:
             parts.append("\n━━━━━━━━━━━━━━━━━\n")
 
@@ -3548,7 +3576,7 @@ def run_scan(now, session, slot_min=None):
         volatility = regime.get("volatility", "Normal")
         adx = regime.get("adx")
         adx_display = f"{adx:.1f}" if isinstance(adx, (int, float)) else "N/A"
-        msg += "ℹ️ <b>No valid setup for this scan.</b>\n"
+        msg += "ℹ️ <b>No selected setup for this scan.</b>\n"
         msg += f"  🧭 Regime: {regime_name} | Vol: {volatility} | ADX: {adx_display}\n"
         msg += f"  Market Bias: {market_bias}\n"
         msg += f"  Tickers evaluated: {len(active_stocks)} stocks, {len(active_etfs)} {'inverse ETFs' if risk_off else 'ETFs'}\n"
