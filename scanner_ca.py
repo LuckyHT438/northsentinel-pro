@@ -129,6 +129,10 @@
 #       existant, avec son motif réel d'exclusion et ses niveaux TP/SL.
 #   Aucun changement aux filtres, règles d'admissibilité, sélection, sizing,
 #   calculs SL/TP ou messages des setups admis.
+# >>> v4.12 — WATCH ONLY : CAPTURE DES REJETS TP/SL 2026-12-21 <<<
+#   Les candidats techniquement qualifiés rejetés aux étapes SL/TP/RR sont
+#   conservés séparément pour la section informative Telegram, sans réintégrer
+#   les listes admissibles ni modifier les filtres ou la sélection de trading.
 # ============================================================
 
 import requests
@@ -441,11 +445,12 @@ HTTP_SESSION = create_session()
 
 DATA_ERRORS = {}
 TP_SL_DIAGNOSTICS = []
+WATCH_ONLY_CANDIDATES = []
 TP_SL_DIAGNOSTICS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tp_sl_diagnostics.json")
 TP_SL_DIAGNOSTICS_RETENTION_DAYS = 30
 
 def _record_tp_sl_diagnostic(ticker, instrument_type, stage, reason, **metrics):
-    """Conserve les diagnostics TP/SL des candidats rejetés, sans modifier la sélection."""
+    """Conserve le diagnostic et capture séparément le candidat rejeté pour Watch Only."""
     record = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "ticker": ticker, "instrument_type": instrument_type,
@@ -459,6 +464,65 @@ def _record_tp_sl_diagnostic(ticker, instrument_type, stage, reason, **metrics):
                 record[key] = json.loads(json.dumps(value, default=str))
             except Exception:
                 record[key] = str(value)
+
+    # Capture depuis les variables locales d'analyse au point exact du rejet.
+    # Le snapshot n'est jamais renvoyé à analyze_* et ne peut donc pas devenir tradable.
+    try:
+        local = sys._getframe(1).f_locals
+        required = ("price", "gap", "direction", "score", "confidence", "inst_score")
+        if all(k in local and local[k] is not None for k in required):
+            is_inverse = bool(local.get("is_inverse_etf", False))
+            is_inverse_1x = bool(local.get("is_inverse_1x", False))
+            l2_score = local.get("l2_score")
+            if l2_score is None:
+                try:
+                    l2 = calculate_synthetic_l2(
+                        ticker=ticker, direction=local["direction"],
+                        current_price=local["price"],
+                        spread_pct=local.get("spread_pct", 0.0),
+                        vwap=local.get("vwap"), poc=local.get("poc"),
+                        verbose=False, hist=local.get("hist_1m")
+                    )
+                    l2_score = l2.get("score", 50)
+                except Exception:
+                    l2_score = 50
+            candidate = {
+                "ticker": ticker, "price": float(local["price"]),
+                "gap": float(local["gap"]), "direction": local["direction"],
+                "score": int(local["score"]),
+                "confidence": float(local["confidence"]),
+                "vol_ratio": float(local.get("vol_signal", local.get("vol_ratio", 1.0)) or 1.0),
+                "inst_interest": float(local["inst_score"]),
+                "vwap": local.get("vwap"), "poc": local.get("poc"),
+                "synthetic_l2_score": float(l2_score if l2_score is not None else 50),
+                "is_inverse_etf": is_inverse, "is_inverse_1x": is_inverse_1x,
+                "rs20": (local.get("rs_data") or {}).get("rs20"),
+                "rs5": (local.get("rs_data") or {}).get("rs5"),
+                "rs_valid": bool((local.get("rs_data") or {}).get("rs_valid", False)),
+                "spread_pct": float(local.get("spread_pct", 0.0) or 0.0),
+                "rvol_intraday": local.get("rvol"),
+                "atr_pct": local.get("atr_pct"),
+                "sl_pct": metrics.get("sl_pct", local.get("sl_final") or
+                                       (local.get("structural_sl") or {}).get("sl_pct")),
+                "tp_pct": metrics.get("tp_pct", local.get("tp_final")),
+                "instrument_type": instrument_type,
+                "watch_rejection_reason": f"{reason} [{stage}]",
+                "watch_rejection_stage": stage,
+                "is_watch_only": True,
+            }
+            # Niveaux SL/TP explicitement inconnus restent inconnus : aucun niveau inventé.
+            if candidate["sl_pct"] is not None:
+                candidate["sl_pct"] = float(candidate["sl_pct"])
+            if candidate["tp_pct"] is not None:
+                candidate["tp_pct"] = float(candidate["tp_pct"])
+            WATCH_ONLY_CANDIDATES.append(candidate)
+            record["watch_candidate_captured"] = True
+        else:
+            record["watch_candidate_captured"] = False
+    except Exception as capture_error:
+        record["watch_candidate_captured"] = False
+        record["watch_capture_error"] = type(capture_error).__name__
+
     TP_SL_DIAGNOSTICS.append(record)
     print("  🧾 TP/SL diagnostic: " + json.dumps(record, ensure_ascii=False, default=str), flush=True)
 
@@ -3212,10 +3276,14 @@ def _telegram_non_admission_reason(candidate, market_bias):
 
 
 def _best_non_admitted_candidate(candidates, is_etf, market_bias):
-    """Meilleur candidat réellement non admis, classé avec le priority_score existant."""
+    """Meilleur candidat non admis (Telegram ou rejet technique SL/TP/RR)."""
     rejected = []
     for candidate in candidates:
-        reason = _telegram_non_admission_reason(candidate, market_bias)
+        telegram_reason = _telegram_non_admission_reason(candidate, market_bias)
+        technical_reason = candidate.get("watch_rejection_reason")
+        reason = technical_reason or telegram_reason
+        if technical_reason and telegram_reason:
+            reason = f"{technical_reason} | {telegram_reason}"
         if reason:
             priority = calculate_priority_score(candidate, market_bias, is_etf)
             rejected.append((priority, candidate, reason))
@@ -3235,8 +3303,10 @@ def _best_non_admitted_candidate(candidates, is_etf, market_bias):
 
 def _build_watch_only_section(stocks_results, etfs_results, market_bias):
     """Construit la section de surveillance à partir des meilleurs rejets Telegram."""
-    best_stock = _best_non_admitted_candidate(stocks_results, False, market_bias)
-    best_etf = _best_non_admitted_candidate(etfs_results, True, market_bias)
+    diagnostic_stocks = [c for c in WATCH_ONLY_CANDIDATES if c.get("instrument_type") == "stock"]
+    diagnostic_etfs = [c for c in WATCH_ONLY_CANDIDATES if c.get("instrument_type") == "etf"]
+    best_stock = _best_non_admitted_candidate(list(stocks_results) + diagnostic_stocks, False, market_bias)
+    best_etf = _best_non_admitted_candidate(list(etfs_results) + diagnostic_etfs, True, market_bias)
 
     if best_stock is None and best_etf is None:
         return ""
@@ -3255,11 +3325,11 @@ def _build_watch_only_section(stocks_results, etfs_results, market_bias):
     for index, (candidate, reason, is_etf) in enumerate(watch_candidates):
         verdict, conviction = _grade(candidate, market_bias)
         entry = float(candidate.get("price") or 0.0)
-        tp_pct = float(candidate.get("tp_pct") or 0.0)
-        sl_pct = float(candidate.get("sl_pct") or 0.0)
-        tp_price = round(entry * (1.0 + tp_pct / 100.0), 2)
-        sl_price = round(entry * (1.0 - sl_pct / 100.0), 2)
-        rr = tp_pct / sl_pct if sl_pct > 0 else 0.0
+        tp_pct = candidate.get("tp_pct")
+        sl_pct = candidate.get("sl_pct")
+        tp_price = round(entry * (1.0 + float(tp_pct) / 100.0), 2) if tp_pct is not None else None
+        sl_price = round(entry * (1.0 - float(sl_pct) / 100.0), 2) if sl_pct is not None else None
+        rr = (float(tp_pct) / float(sl_pct)) if tp_pct is not None and sl_pct is not None and float(sl_pct) > 0 else None
 
         if is_etf:
             instrument_label = "ETF INVERSÉ" if candidate.get("is_inverse_etf", False) else "ETF"
@@ -3270,11 +3340,14 @@ def _build_watch_only_section(stocks_results, etfs_results, market_bias):
 
         parts.append(f"• Verdict: {verdict}\n")
         parts.append(f"• Conviction: {conviction}\n")
+        sl_display = f"${format_price(sl_price)}" if sl_price is not None else "N/A (rejet avant validation SL)"
+        tp_display = f"${format_price(tp_price)}" if tp_price is not None else "N/A (aucun TP validé)"
+        rr_display = f"{rr:.2f}" if rr is not None else "N/A"
         parts.append(
-            f"🎯 Entry: ${format_price(entry)}    🛑 Stop Loss: ${format_price(sl_price)}\n"
+            f"🎯 Entry: ${format_price(entry)}    🛑 Stop Loss: {sl_display}\n"
         )
         parts.append(
-            f"💰 Take Profit: ${format_price(tp_price)}   ⚖️ Risk/Reward: {rr:.2f}\n"
+            f"💰 Take Profit: {tp_display}   ⚖️ Risk/Reward: {rr_display}\n"
         )
         parts.append(f"\n⚠️ <b>Reason not admitted:</b> {reason}\n")
         if index < len(watch_candidates) - 1:
@@ -3329,6 +3402,7 @@ def run_scan(now, session, slot_min=None):
     t_scan0 = time.time()
     _reset_data_errors()
     TP_SL_DIAGNOSTICS.clear()
+    WATCH_ONLY_CANDIDATES.clear()
     _RS_CACHE.clear()
     global _RS_BENCHMARK_CACHE
     _RS_BENCHMARK_CACHE = None
