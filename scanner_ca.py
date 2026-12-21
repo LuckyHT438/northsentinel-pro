@@ -123,6 +123,12 @@
 #   E4. Mixed et Low avec moins de 3/5 critères verts restent exclus.
 #   Le comptage Low conserve les seuils adaptés aux ETF inversés.
 #   Filtres d'analyse, SL/TP, sizing et format Telegram inchangés.
+# >>> v4.11 — CANDIDATS NON ADMIS À SURVEILLER (2026-12-21) <<<
+#   W1. Si aucun setup n'est envoyé, le message Telegram peut afficher le
+#       meilleur candidat Stock et/ou ETF non admis, classé avec le priority_score
+#       existant, avec son motif réel d'exclusion et ses niveaux TP/SL.
+#   Aucun changement aux filtres, règles d'admissibilité, sélection, sizing,
+#   calculs SL/TP ou messages des setups admis.
 # ============================================================
 
 import requests
@@ -3158,6 +3164,125 @@ def _filter_telegram_eligible(stocks_results, etfs_results, market_bias):
     return stocks_primary, etfs_primary, stocks_fallback, etfs_fallback
 
 
+def _telegram_non_admission_reason(candidate, market_bias):
+    """Retourne le motif réel d'exclusion Telegram/sélection, sans changer les règles."""
+    if not TELEGRAM_ELIGIBILITY.get("enabled", True):
+        if candidate.get("direction") != "LONG":
+            return f"Direction {candidate.get('direction', 'N/A')} non admise : stratégie LONG only."
+        return None
+
+    verdict, conviction = _grade(candidate, market_bias)
+    allowed_verdicts = TELEGRAM_ELIGIBILITY["verdicts"]
+    allowed_convictions = TELEGRAM_ELIGIBILITY["convictions"]
+    low_min = int(TELEGRAM_ELIGIBILITY.get("low_min_green", 3))
+
+    # Même ordre de priorité que _filter_telegram_eligible().
+    if verdict not in allowed_verdicts:
+        return (
+            f"Verdict {verdict} non admissible pour Telegram "
+            f"(verdicts autorisés : {'/'.join(allowed_verdicts)})."
+        )
+
+    if conviction in allowed_convictions:
+        # Le candidat est admissible Telegram; le filtre de sélection LONG-only
+        # est contrôlé ensuite, si nécessaire.
+        if candidate.get("direction") != "LONG":
+            return f"Direction {candidate.get('direction', 'N/A')} non admise : stratégie LONG only."
+        return None
+
+    if conviction == "Low":
+        green_count = _telegram_green_count(candidate)
+        if green_count < low_min:
+            return (
+                f"Conviction Low : {green_count}/5 critères verts "
+                f"(minimum requis : {low_min}/5)."
+            )
+
+        # Strong/Low >= seuil est primaire; Favorable/Low >= seuil est un
+        # candidat de repli. Tous deux sont admissibles selon les règles E2/E3.
+        if verdict in ("Strong", "Favorable"):
+            if candidate.get("direction") != "LONG":
+                return f"Direction {candidate.get('direction', 'N/A')} non admise : stratégie LONG only."
+            return None
+
+    return (
+        f"Combinaison Verdict/Conviction {verdict}/{conviction} "
+        "non couverte par les règles d'admissibilité Telegram."
+    )
+
+
+def _best_non_admitted_candidate(candidates, is_etf, market_bias):
+    """Meilleur candidat réellement non admis, classé avec le priority_score existant."""
+    rejected = []
+    for candidate in candidates:
+        reason = _telegram_non_admission_reason(candidate, market_bias)
+        if reason:
+            priority = calculate_priority_score(candidate, market_bias, is_etf)
+            rejected.append((priority, candidate, reason))
+
+    if not rejected:
+        return None
+
+    rejected.sort(key=lambda item: item[0], reverse=True)
+    priority, candidate, reason = rejected[0]
+    print(
+        f"  👀 Meilleur candidat non admis ({'ETF' if is_etf else 'STOCK'}) : "
+        f"{candidate['ticker']} | priorité {priority:.2f} | {reason}",
+        flush=True
+    )
+    return candidate, reason
+
+
+def _build_watch_only_section(stocks_results, etfs_results, market_bias):
+    """Construit la section de surveillance à partir des meilleurs rejets Telegram."""
+    best_stock = _best_non_admitted_candidate(stocks_results, False, market_bias)
+    best_etf = _best_non_admitted_candidate(etfs_results, True, market_bias)
+
+    if best_stock is None and best_etf is None:
+        return ""
+
+    parts = [
+        "<b>SETUPS TO WATCH ONLY — NOT APPROVED</b>\n",
+        "These interesting candidates do not meet all Telegram eligibility requirements.\n",
+    ]
+
+    watch_candidates = []
+    if best_stock is not None:
+        watch_candidates.append((best_stock[0], best_stock[1], False))
+    if best_etf is not None:
+        watch_candidates.append((best_etf[0], best_etf[1], True))
+
+    for index, (candidate, reason, is_etf) in enumerate(watch_candidates):
+        verdict, conviction = _grade(candidate, market_bias)
+        entry = float(candidate.get("price") or 0.0)
+        tp_pct = float(candidate.get("tp_pct") or 0.0)
+        sl_pct = float(candidate.get("sl_pct") or 0.0)
+        tp_price = round(entry * (1.0 + tp_pct / 100.0), 2)
+        sl_price = round(entry * (1.0 - sl_pct / 100.0), 2)
+        rr = tp_pct / sl_pct if sl_pct > 0 else 0.0
+
+        if is_etf:
+            instrument_label = "ETF INVERSÉ" if candidate.get("is_inverse_etf", False) else "ETF"
+            parts.append(f"\n📊 <b>{instrument_label} — {candidate['ticker']}</b>\n")
+            parts.append(f"• Technical Score: {candidate.get('score', 'N/A')}/5\n")
+        else:
+            parts.append(f"\n📈 <b>STOCK — {candidate['ticker']}</b>\n")
+
+        parts.append(f"• Verdict: {verdict}\n")
+        parts.append(f"• Conviction: {conviction}\n")
+        parts.append(
+            f"🎯 Entry: ${format_price(entry)}    🛑 Stop Loss: ${format_price(sl_price)}\n"
+        )
+        parts.append(
+            f"💰 Take Profit: ${format_price(tp_price)}   ⚖️ Risk/Reward: {rr:.2f}\n"
+        )
+        parts.append(f"\n⚠️ <b>Reason not admitted:</b> {reason}\n")
+        if index < len(watch_candidates) - 1:
+            parts.append("\n━━━━━━━━━━━━━━━━━\n")
+
+    return "\n" + "".join(parts).rstrip() + "\n"
+
+
 def requote_selected(selected_items):
     """v4.5 — re-cote les setups retenus juste avant l'envoi (au plus 2 appels).
     N'altère ni l'entrée ni le SL/TP : renseigne price_now / drift_pct pour
@@ -3357,6 +3482,9 @@ def run_scan(now, session, slot_min=None):
             msg += "  No candidates met the required technical, relative-strength, and Verdict/Conviction criteria.\n"
         else:
             msg += "  No candidates met the required technical and Verdict/Conviction criteria.\n"
+
+        # Section informative uniquement : elle ne participe jamais à la sélection.
+        msg += _build_watch_only_section(stocks_results, etfs_results, market_bias)
 
     msg += "\n━━━━━━━━━━━━━━━━━\n\n"
     msg += "<i>Informational automated signal. Not financial or trading advice.</i>"
