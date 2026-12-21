@@ -1616,7 +1616,7 @@ def calculate_horizon_cap_pct(atr_daily_pct, session, analysis_now=None, slot_mi
         cutoff_min = min(scan_start_min + 90.0, 12 * 60 + 15)
     else:
         cutoff_min = 15 * 60 + 55
-    horizon_min = cutoff_min - now_min - 1.0  # latence manuelle
+    horizon_min = cutoff_min - now_min - 0.5  # latence manuelle
     if horizon_min <= 0:
         return 0.0, horizon_min
     try:
