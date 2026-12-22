@@ -3367,6 +3367,9 @@ def _build_watch_only_section(stocks_results, etfs_results, market_bias):
             # A TP logged on a rejection path is diagnostic, not a validated target.
             tp_pct = None
         sl_pct = candidate.get("sl_pct")
+        if candidate.get("watch_rejection_stage") in {"SL_STRUCTURE", "SL_BOUNDS", "SL_HORIZON_MAX"}:
+            # A stop logged on a rejection path is not a validated technical SL.
+            sl_pct = None
         sl_kind = "Technical" if sl_pct is not None else "Indicative"
         tp_kind = "Technical" if tp_pct is not None else "Indicative"
         # Fallback levels are created only for the one or two candidates already
@@ -3416,7 +3419,6 @@ def _build_watch_only_section(stocks_results, etfs_results, market_bias):
         parts.append(
             f"💰 Take Profit: {tp_display}   ⚖️ Risk/Reward: {rr_display}\n"
         )
-        parts.append(f"\n⚠️ <b>Reason not admitted:</b> {_watch_reason_english(reason)}\n")
         if index < len(watch_candidates) - 1:
             parts.append("\n━━━━━━━━━━━━━━━━━\n")
 
