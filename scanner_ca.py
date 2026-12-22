@@ -3350,7 +3350,7 @@ def _build_watch_only_section(stocks_results, etfs_results, market_bias):
 
     parts = [
         "<b>Setups to Watch — Indicative Levels</b>\n",
-        "Watch only. Replacement levels are indicative and do not approve the setup for Telegram.\n",
+        "Replacement levels are indicative and do not approve the setup for Telegram.\n",
     ]
 
     watch_candidates = []
