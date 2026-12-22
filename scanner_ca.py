@@ -508,6 +508,9 @@ def _record_tp_sl_diagnostic(ticker, instrument_type, stage, reason, **metrics):
                 "instrument_type": instrument_type,
                 "watch_rejection_reason": f"{reason} [{stage}]",
                 "watch_rejection_stage": stage,
+                "watch_structure": local.get("structure"),
+                "watch_structural_sl": local.get("structural_sl"),
+                "watch_tp_candidates": local.get("tp_candidates"),
                 "is_watch_only": True,
             }
             # Niveaux SL/TP explicitement inconnus restent inconnus : aucun niveau inventé.
@@ -3346,8 +3349,8 @@ def _build_watch_only_section(stocks_results, etfs_results, market_bias):
         return ""
 
     parts = [
-        "<b>SETUPS TO WATCH ONLY</b>\n",
-        "These candidates do not meet some key eligibility requirements.\n",
+        "<b>Setups to Watch — Indicative Levels</b>\n",
+        "Watch only. Replacement levels are indicative and do not approve the setup for Telegram.\n",
     ]
 
     watch_candidates = []
@@ -3360,9 +3363,39 @@ def _build_watch_only_section(stocks_results, etfs_results, market_bias):
         verdict, conviction = _grade(candidate, market_bias)
         entry = float(candidate.get("price") or 0.0)
         tp_pct = candidate.get("tp_pct")
+        if candidate.get("watch_rejection_stage") in {"TP_STRUCTURE", "RR_MIN", "TP_ATR_CAP"}:
+            # A TP logged on a rejection path is diagnostic, not a validated target.
+            tp_pct = None
         sl_pct = candidate.get("sl_pct")
-        tp_price = round(entry * (1.0 + float(tp_pct) / 100.0), 2) if tp_pct is not None else None
-        sl_price = round(entry * (1.0 - float(sl_pct) / 100.0), 2) if sl_pct is not None else None
+        sl_kind = "Technical" if sl_pct is not None else "Indicative"
+        tp_kind = "Technical" if tp_pct is not None else "Indicative"
+        # Fallback levels are created only for the one or two candidates already
+        # selected for this watch section. They never flow back into trading lists.
+        if sl_pct is None and entry > 0:
+            atr_pct = candidate.get("atr_pct")
+            atr_pct = float(atr_pct) if isinstance(atr_pct, (int, float)) and atr_pct > 0 else 1.0
+            sl_pct = max(float(TECH_STRUCTURE_CONFIG.get("min_sl_pct", 0.35)), min(1.50, atr_pct * 0.50))
+        if tp_pct is None and sl_pct is not None:
+            rr_by_verdict = {"Strong": 2.0, "Favorable": 1.75, "Mixed": 1.50}
+            conviction_mult = {"High": 1.0, "Moderate": 0.9, "Low": 0.8}
+            rr_target = rr_by_verdict.get(verdict, 1.5) * conviction_mult.get(conviction, 0.8)
+            spread_pct = float(candidate.get("spread_pct") or 0.0)
+            tp_pct = float(sl_pct) * rr_target + spread_pct
+            # Keep the indicative target under any known session horizon cap.
+            horizon_cap = candidate.get("plafond_horizon_pct")
+            if isinstance(horizon_cap, (int, float)) and horizon_cap > 0:
+                tp_pct = min(tp_pct, float(horizon_cap))
+            tp_pct = max(0.01, tp_pct)
+        if sl_pct is not None:
+            candidate_sl_price = round(entry * (1.0 - float(sl_pct) / 100.0), 2)
+        else:
+            candidate_sl_price = None
+        if tp_pct is not None:
+            candidate_tp_price = round(entry * (1.0 + float(tp_pct) / 100.0), 2)
+        else:
+            candidate_tp_price = None
+        tp_price = candidate_tp_price
+        sl_price = candidate_sl_price
         rr = (float(tp_pct) / float(sl_pct)) if tp_pct is not None and sl_pct is not None and float(sl_pct) > 0 else None
 
         if is_etf:
@@ -3374,8 +3407,8 @@ def _build_watch_only_section(stocks_results, etfs_results, market_bias):
 
         parts.append(f"• Verdict: {verdict}\n")
         parts.append(f"• Conviction: {conviction}\n")
-        sl_display = f"${format_price(sl_price)}" if sl_price is not None else "N/A (SL not validated)"
-        tp_display = f"${format_price(tp_price)}" if tp_price is not None else "N/A (no valid TP)"
+        sl_display = f"${format_price(sl_price)} ({sl_kind})" if sl_price is not None else "N/A"
+        tp_display = f"${format_price(tp_price)} ({tp_kind})" if tp_price is not None else "N/A"
         rr_display = f"{rr:.2f}" if rr is not None else "N/A"
         parts.append(
             f"🎯 Entry: ${format_price(entry)}    🛑 Stop Loss: {sl_display}\n"
@@ -3582,7 +3615,7 @@ def run_scan(now, session, slot_min=None):
         volatility = regime.get("volatility", "Normal")
         adx = regime.get("adx")
         adx_display = f"{adx:.1f}" if isinstance(adx, (int, float)) else "N/A"
-        msg += "ℹ️ <b>No selected setup for this scan.</b>\n"
+        msg += "ℹ️ <b>No setup selected for Telegram in this scan.</b>\n"
         msg += f"  🧭 Regime: {regime_name} | Vol: {volatility} | ADX: {adx_display}\n"
         msg += f"  Market Bias: {market_bias}\n"
         msg += f"  Tickers evaluated: {len(active_stocks)} stocks, {len(active_etfs)} {'inverse ETFs' if risk_off else 'ETFs'}\n"
