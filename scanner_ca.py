@@ -3404,7 +3404,6 @@ def _build_watch_only_section(stocks_results, etfs_results, market_bias):
         if is_etf:
             instrument_label = "INVERSE ETF" if candidate.get("is_inverse_etf", False) else "ETF"
             parts.append(f"\n📊 <b>{instrument_label} — {candidate['ticker']}</b>\n")
-            parts.append(f"• Technical Score: {candidate.get('score', 'N/A')}/5\n")
         else:
             parts.append(f"\n📈 <b>STOCK — {candidate['ticker']}</b>\n")
 
