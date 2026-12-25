@@ -264,37 +264,108 @@ def is_ca_market_closed(check_date=None):
     return check_date in adjusted_ca
 
 
+def get_early_close_markets(check_date=None):
+    """Marchés fermant à 13h00 ET : 24 déc. US+CA, Black Friday/3 juil. US, 31 déc. CA.
+    Un marché déjà fermé toute la journée (férié observé) est exclu."""
+    if check_date is None:
+        check_date = datetime.now(MONTREAL_TZ).date()
+    elif isinstance(check_date, datetime):
+        check_date = check_date.date()
+    if check_date.weekday() >= 5:
+        return set()
+    year = check_date.year
+    thanksgiving = date(year, 11, 1)
+    while thanksgiving.weekday() != 3:
+        thanksgiving += timedelta(days=1)
+    thanksgiving += timedelta(days=21)
+    black_friday = thanksgiving + timedelta(days=1)
+    markets = set()
+    if check_date == date(year, 12, 24):
+        markets = {'US', 'CA'}
+    elif check_date == date(year, 12, 31):
+        markets = {'CA'}
+    elif check_date == black_friday or check_date == date(year, 7, 3):
+        markets = {'US'}
+    if 'US' in markets and is_us_market_closed(check_date):
+        markets.discard('US')
+    if 'CA' in markets and is_ca_market_closed(check_date):
+        markets.discard('CA')
+    return markets
+
+
 def is_market_closed(check_date=None):
     if check_date is None:
         check_date = datetime.now(MONTREAL_TZ).date()
     elif isinstance(check_date, datetime):
         check_date = check_date.date()
-
-    year = check_date.year
-    thanksgiving = date(year, 11, 1)
-    while thanksgiving.weekday() != 3:  # fourth Thursday of November
-        thanksgiving += timedelta(days=1)
-    thanksgiving += timedelta(days=21)
-    black_friday = thanksgiving + timedelta(days=1)
-    early_close_dates = {black_friday}
-    christmas_eve = date(year, 12, 24)
-    if christmas_eve.weekday() < 5:
-        early_close_dates.add(christmas_eve)
-
-    if check_date in early_close_dates:
-        return 'early_close'
-
     us_closed = is_us_market_closed(check_date)
     ca_closed = is_ca_market_closed(check_date)
-
     if us_closed and ca_closed:
         return 'closed'
+    if get_early_close_markets(check_date):
+        return 'early_close'
     elif us_closed:
         return 'us_closed'
     elif ca_closed:
         return 'ca_closed'
     else:
         return 'open'
+
+
+def build_early_close_block(now_mtl):
+    """Bloc d'en-tête Telegram validé pour les jours de fermeture anticipée."""
+    markets = get_early_close_markets(now_mtl.date())
+    if not markets:
+        return ""
+    before_close = (now_mtl.hour, now_mtl.minute) < (13, 0)
+    block = "⚠️ EARLY CLOSE TODAY (1:00 PM ET)\n"
+    if markets == {'US', 'CA'}:
+        if before_close:
+            block += "🇺🇸 US market closes at 1:00 PM ET\n"
+            block += "🇨🇦 CA market closes at 1:00 PM ET\n"
+            block += "🚫 No 1:45 PM scan — No 3:50 PM Overnight scan\n"
+            block += "⏰ Exit intraday positions before 1:00 PM ET\n"
+        else:
+            block += "🇺🇸 US market closed since 1:00 PM ET\n"
+            block += "🇨🇦 CA market closed since 1:00 PM ET\n"
+    elif markets == {'US'}:
+        if before_close:
+            block += "🇺🇸 US market closes at 1:00 PM ET\n"
+            block += "🇨🇦 CA market open until 4:00 PM ET\n"
+            block += "🇨🇦 1:45 PM scan: CA setups only\n"
+            block += "🚫 No 3:50 PM Overnight scan (US only)\n"
+            block += "⏰ Exit US intraday positions before 1:00 PM ET\n"
+        else:
+            block += "🇺🇸 US market closed since 1:00 PM ET — CA setups only\n"
+    elif markets == {'CA'}:
+        if before_close:
+            block += "🇨🇦 CA market closes at 1:00 PM ET\n"
+            block += "🇺🇸 US market open until 4:00 PM ET\n"
+            block += "🇺🇸 1:45 PM scan: US setups only\n"
+            block += "⏰ Exit CA intraday positions before 1:00 PM ET\n"
+        else:
+            block += "🇨🇦 CA market closed since 1:00 PM ET — US setups only\n"
+    return block
+
+
+def send_early_close_reminder(now_mtl, cancelled_line, title="⚠️ EARLY CLOSE REMINDER", extra_lines=None):
+    """Court message de rappel validé, sans aucun scan."""
+    markets = get_early_close_markets(now_mtl.date())
+    message = "🤖 <b>NorthSentinel Pro</b>™\n"
+    message += f"{title}\n"
+    message += f"📅 {now_mtl.strftime('%Y-%m-%d %H:%M')} (Montreal)\n"
+    message += "═" * 35 + "\n"
+    if 'US' in markets:
+        message += "🇺🇸 US market closed since 1:00 PM ET\n"
+    if 'CA' in markets:
+        message += "🇨🇦 CA market closed since 1:00 PM ET\n"
+    if extra_lines:
+        for line in extra_lines:
+            message += f"{line}\n"
+    message += f"🚫 {cancelled_line}\n"
+    message += "\n<i>Automated informational signal. Not financial or trading advice.</i>"
+    send_telegram(message)
+
 
 # === SESSION HTTP UNIFIÉE ===
 def create_session():
@@ -1502,6 +1573,21 @@ def main():
     elif market_status == 'early_close':
         print(f"⏰ Early close today (1:00 PM ET)")
     
+    early_close_markets = get_early_close_markets(now_mtl.date())
+    after_early_close = (heure, minute) >= (13, 0)
+    is_overnight_window = jour in [0, 1, 2, 3, 4] and heure == 15 and 50 <= minute <= 54
+    if early_close_markets:
+        print(f"⏰ Early close markets: {sorted(early_close_markets)}")
+    if early_close_markets == {'US', 'CA'} and after_early_close and not is_overnight_window:
+        print("🚫 Both markets closed since 1:00 PM ET — 1:45 PM scan cancelled")
+        send_early_close_reminder(now_mtl, "1:45 PM scan cancelled")
+        return
+    if is_overnight_window and 'US' in early_close_markets:
+        cancelled = "Overnight scan cancelled" if early_close_markets == {'US', 'CA'} else "Overnight scan cancelled (US only)"
+        print(f"🚫 US market closed since 1:00 PM ET — {cancelled}")
+        send_early_close_reminder(now_mtl, cancelled)
+        return
+
     if jour >= 5:
         print("🔧 Weekend — Manual run authorized")
     
@@ -1517,6 +1603,9 @@ def main():
         
         if tomorrow_status == 'closed':
             print(f"🏖️ Both markets closed tomorrow - No Overnight Check")
+            send_early_close_reminder(now_mtl, "Overnight scan cancelled",
+                title="⚠️ OVERNIGHT CANCELLED",
+                extra_lines=["🏖️ US and CA markets closed tomorrow"])
             return
         
         # Scan Overnight de 15h50 : US seulement (tickers CA non négociables après 16h00)
@@ -1525,6 +1614,9 @@ def main():
         
         if exclude_us:
             print(f"🇺🇸 US market closed today or tomorrow — nothing to scan for Overnight (CA tickers not tradable after 4:00 PM), exiting")
+            send_early_close_reminder(now_mtl, "Overnight scan cancelled (US only)",
+                title="⚠️ OVERNIGHT CANCELLED",
+                extra_lines=["🇺🇸 US market closed today or tomorrow"])
             return
         print(f"🇺🇸 Overnight scan — US only (CA tickers not tradable after 4:00 PM)")
         
@@ -1596,8 +1688,7 @@ def main():
         message += f"🇨🇦 CA tickers not tradable after 4:00 PM — US setups only\n"
         message += f"📅 {now_mtl.strftime('%Y-%m-%d %H:%M')} (Montreal)\n"
         message += f"💰 Capital: {format_capital(CAPITAL)} | Min Gap: {GAP_MIN}%\n"
-        if market_status == 'early_close':
-            message += f"⚠️ EARLY CLOSE TODAY (1:00 PM ET)\n"
+        message += build_early_close_block(now_mtl)
         message += "═" * 35 + "\n"
         
         if post_news_tomorrow and news_tomorrow:
@@ -1792,8 +1883,8 @@ def main():
     current_score_min_actions = SCORE_MIN_ACTIONS
     current_score_min_fnb = SCORE_MIN_FNB
     
-    exclude_ca_normal = (market_status == 'ca_closed')
-    exclude_us_normal = (market_status == 'us_closed')
+    exclude_ca_normal = (market_status == 'ca_closed') or (after_early_close and 'CA' in early_close_markets)
+    exclude_us_normal = (market_status == 'us_closed') or (after_early_close and 'US' in early_close_markets)
     
     # 🔧 Gap minimum avec bias
     GAP_MIN = get_gap_min(global_bias)
@@ -1878,8 +1969,7 @@ def main():
         message += f"🇺🇸 US market closed — CA setups only\n"
     message += f"📅 {now_mtl.strftime('%Y-%m-%d %H:%M')} (Montreal)\n"
     message += f"💰 Capital: {format_capital(CAPITAL)} | Min Gap: {GAP_MIN}%\n"
-    if market_status == 'early_close':
-        message += f"⚠️ EARLY CLOSE TODAY (1:00 PM ET)\n"
+    message += build_early_close_block(now_mtl)
     message += "═" * 35 + "\n"
     
     if post_news and news_info:
